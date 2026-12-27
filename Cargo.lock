@@ -3014,7 +3014,7 @@ checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 [[package]]
 name = "miniquad"
 version = "0.3.15"
-source = "git+https://github.com/Phira-Pro/prpr-miniquad?rev=d3e2ff4ea47d90e54666c71f0b69cf9df6f8e40a#d3e2ff4ea47d90e54666c71f0b69cf9df6f8e40a"
+source = "git+https://github.com/ThePZY3473/prpr-miniquad?rev=fc11e317e6db64e99d68b1227e326c2b48b7e9ac#fc11e317e6db64e99d68b1227e326c2b48b7e9ac"
 dependencies = [
  "hms-opengtx-binding",
  "jni 0.21.1",
