@@ -8,13 +8,7 @@ import android.util.Log;
 public final class PhiraApplication extends Application {
     @Override protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
-        if (!ApkSignatureVerifier.isOfficial(base)) {
-            try {
-                Process.killProcess(Process.myPid());
-            } finally {
-                Runtime.getRuntime().halt(1);
-            }
-        }
+        // 本地/自建构建：跳过官方签名证书校验
     }
 
     @Override public void onCreate() {
