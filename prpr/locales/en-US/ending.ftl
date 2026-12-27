@@ -5,7 +5,6 @@ detail = DETAILS
 
 new-best = NEW BEST
 max-combo = MAX COMBO
-rks-delta = RKS CHANGE
 accuracy = Accuracy
 error = Error
 
@@ -19,3 +18,5 @@ still-uploading = Uploading record to leaderboard…
 
 apply-offset = Apply Offset
 offset-applied = Suggested offset applied
+
+play-settings = Play settings

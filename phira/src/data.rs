@@ -23,6 +23,36 @@ use uuid::Uuid;
 
 const MAX_IMPORT_RETRIES: u8 = 2;
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CharacterTextOverrides {
+    pub artist: Option<String>,
+    pub designer: Option<String>,
+    pub intro: Option<String>,
+}
+
+impl CharacterTextOverrides {
+    pub fn from_character(character: &Character) -> Self {
+        Self {
+            artist: Some(character.artist.clone()),
+            designer: Some(character.designer.clone()),
+            intro: Some(character.intro.clone()),
+        }
+    }
+
+    pub fn apply(&self, character: &mut Character) {
+        for (value, field) in [
+            (&self.artist, &mut character.artist),
+            (&self.designer, &mut character.designer),
+            (&self.intro, &mut character.intro),
+        ] {
+            if let Some(value) = value {
+                field.clone_from(value);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BriefChartInfo {
@@ -99,10 +129,25 @@ fn default_anys_gateway() -> String {
     "https://anys.mivik.moe".to_string()
 }
 
+/// How the current session was signed in. On HYKB builds this decides which
+/// anti-addiction check covers a restored session: a HYKB login is covered by
+/// the HYKB login SDK's own enforcement, an email login by the GTS SDK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginSource {
+    Email,
+    Hykb,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Data {
+    pub judge_presets: Vec<crate::judgement_presets::JudgePreset>,
+    pub judge_preset_id: Option<String>,
     pub me: Option<User>,
+    /// Source of the current session; `None` (logged out, or data written by
+    /// an older version) is treated as an email session — the stricter GTS path.
+    pub login_source: Option<LoginSource>,
     pub charts: Vec<LocalChart>,
     pub local_records: HashMap<String, Option<SimpleRecord>>,
     pub config: Config,
@@ -117,7 +162,11 @@ pub struct Data {
     pub read_tos_and_policy: bool,
     pub terms_modified: Option<String>,
     pub ignored_version: Option<semver::Version>,
+    pub ignored_pro_release: Option<String>,
     pub character: Option<Character>,
+    pub character_name_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character_text_overrides: Option<CharacterTextOverrides>,
 
     pub enable_anys: bool,
     #[serde(default = "default_anys_gateway")]
@@ -140,7 +189,19 @@ pub struct Data {
 }
 
 impl Data {
+    /// Gameplay and replay resolve the current selection from the same library.
+    pub fn selected_respack_path(&self) -> Result<Option<String>> {
+        self.respack_id
+            .checked_sub(1)
+            .and_then(|index| self.respacks.get(index))
+            .map(|name| Ok(format!("{}/{}", dir::respacks()?, name)))
+            .transpose()
+    }
     pub async fn init(&mut self) -> Result<()> {
+        self.config.phigros_rules.sanitize();
+        for preset in &mut self.judge_presets {
+            preset.settings.normalize();
+        }
         fn persist_retry_state(data: &Data) {
             let res = (|| -> Result<()> {
                 let root = dir::root().with_context(|| "failed to get root directory")?;
@@ -190,7 +251,13 @@ impl Data {
         });
 
         let charts = dir::charts()?;
-        self.charts.retain(|it| Path::new(&format!("{}/{}", charts, it.local_path)).exists());
+        // 只保留真实存在的谱面目录：历史数据里可能有指向散落文件的条目，
+        // 打开时会一路报 not dir。
+        self.charts.retain(|it| {
+            let path = format!("{}/{}", charts, it.local_path);
+            let path = Path::new(&path);
+            path.exists() && path.is_dir()
+        });
         let occurred: HashSet<_> = self.charts.iter().map(|it| it.local_path.clone()).collect();
         for entry in std::fs::read_dir(dir::custom_charts()?)? {
             let entry = entry?;
@@ -198,6 +265,11 @@ impl Data {
             let filename = filename.to_str().unwrap();
             let filename = format!("custom/{filename}");
             let path = entry.path();
+            // 谱面必须是目录；`.pez` / `.zip` 之类的散落文件不能进谱面表，
+            // 否则后面按目录打开时会一直报 not dir。
+            if !path.is_dir() {
+                continue;
+            }
             if occurred.contains(&filename) {
                 self.import_scan_retry.remove(&filename);
                 continue;
@@ -311,6 +383,8 @@ impl Data {
 
         self.config.init();
         PREFER_REDUCED_MOTION.store(self.prefer_reduced_motion, Ordering::Relaxed);
+        prpr::ui::FONT_ATLAS_POOL.store(self.config.font_atlas_pool, Ordering::Relaxed);
+        prpr::core::EFFECT_RENDER_OPTIMIZED.store(self.config.effect_render_optimized, Ordering::Relaxed);
         Ok(())
     }
 

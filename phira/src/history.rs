@@ -27,6 +27,14 @@ pub const MAX_RECORDS: usize = 3000;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Record {
+    /// Present only in the local-board view of a portable imported replay.
+    pub replay_file: Option<String>,
+    pub replay_player: Option<String>,
+    pub replay_imported: bool,
+    pub replay_result_unknown: bool,
+    pub replay_mode: Option<String>,
+    pub replay_speed: Option<f32>,
+    pub replay_rules: Option<String>,
     /// 结束时的 Unix 毫秒时间戳。
     pub time: i64,
     /// 谱面标识：官方谱用 `id:<id>`，本地导入谱用 `local:<local_path>`，
@@ -41,10 +49,19 @@ pub struct Record {
     pub num_of_notes: u32,
     /// Perfect / Good / Bad / Miss（Perfect+ 已并入 Perfect）
     pub counts: [u32; 4],
+    pub grade_counts: Option<[u32; 8]>,
+    pub grading: Option<prpr::config::JudgeGrading>,
     /// 判定误差分布（早 ← → 晚）
     pub hist: Vec<u32>,
     /// 本局成绩协议 RMS（秒）；旧存档可能保留旧版本的偏差标准差。
     pub std: f32,
+    /// 是否计入本地成绩榜；未评级/降速对局只保留历史与回放。
+    #[serde(default = "rated_default")]
+    pub rated: bool,
+}
+
+fn rated_default() -> bool {
+    true
 }
 
 impl Record {
@@ -70,6 +87,12 @@ impl Record {
 
 static RECORDS: Lazy<Mutex<Option<Vec<Record>>>> = Lazy::new(|| Mutex::new(None));
 static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Drops the in-memory list so the next read reloads the file (after a restore).
+pub fn reload() {
+    *RECORDS.lock().unwrap() = None;
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
 
 pub fn revision() -> u64 {
     REVISION.load(Ordering::Relaxed)
@@ -129,8 +152,18 @@ pub fn push(record: Record) -> Result<()> {
 pub fn save() -> Result<()> {
     let text = with_records(|it| serde_json::to_string(it))?;
     let path = path()?;
-    std::fs::write(&path, text).with_context(|| format!("failed to write {path}"))?;
+    crate::transfer::write_atomic(std::path::Path::new(&path), text.as_bytes()).with_context(|| format!("failed to write {path}"))?;
     Ok(())
+}
+
+pub fn attach_replay(key: &str, time: i64, path: &std::path::Path) -> Result<()> {
+    with_records(|records| {
+        if let Some(record) = records.iter_mut().find(|r| r.key == key && r.time == time) {
+            record.replay_file = Some(path.to_string_lossy().into_owned());
+        }
+    });
+    REVISION.fetch_add(1, Ordering::Relaxed);
+    save()
 }
 
 /// 导出成 JSON 文本。
@@ -178,8 +211,11 @@ pub fn record_play(
     max_combo: u32,
     num_of_notes: u32,
     counts: [u32; 4],
+    grade_counts: Option<[u32; 8]>,
+    grading: Option<prpr::config::JudgeGrading>,
     hist: &[u32],
     std: f32,
+    rated: bool,
 ) -> Result<i64> {
     let key = if let Some(id) = chart_id {
         format!("id:{id}")
@@ -200,8 +236,37 @@ pub fn record_play(
         max_combo,
         num_of_notes,
         counts,
+        grade_counts,
+        grading,
         hist: hist.to_vec(),
         std,
+        rated,
+        ..Default::default()
     })?;
     Ok(time)
+}
+
+#[cfg(test)]
+mod grade_tests {
+    use super::*;
+    #[test]
+    fn legacy_history_and_eight_grade_history_roundtrip_without_losing_counts() {
+        let old: Record = serde_json::from_str(r#"{"counts":[3,2,1,0],"numOfNotes":6}"#).unwrap();
+        assert!(old.grade_counts.is_none() && old.grading.is_none());
+        let detailed = Record {
+            counts: [2, 1, 1, 1],
+            grade_counts: Some([1; 8]),
+            grading: Some(prpr::config::JudgeGrading {
+                detailed: true,
+                ..Default::default()
+            }),
+            num_of_notes: 8,
+            max_combo: 6,
+            ..Default::default()
+        };
+        let restored: Record = serde_json::from_str(&serde_json::to_string(&detailed).unwrap()).unwrap();
+        assert_eq!(restored.grade_counts, Some([1; 8]));
+        assert!(restored.grading.unwrap().detailed);
+        assert!(!restored.is_full_combo() && !restored.is_all_perfect());
+    }
 }

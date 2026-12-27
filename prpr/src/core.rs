@@ -25,24 +25,33 @@ mod anim;
 pub use anim::{Anim, AnimFloat, AnimVector, Keyframe};
 
 mod block;
+pub(crate) mod hide_cover;
 pub use block::{block_touch_blocked, touch_inset_world, BlockArea, BlockMoveEvent, BlockPhase, BlockRotateEvent, BlockScaleEvent, BlockTransform};
 
 mod block_shader;
+
 pub(crate) use block_shader::prepare_block_effects;
+pub(crate) use block_shader::{clear_prepared_block_geometry, prepare_block_geometry};
 mod block_audio;
 pub(crate) use block_audio::BlockAudio;
 pub(crate) use block_shader::reset_block_effects;
 pub use block_shader::{draw_disabled_zones, draw_zones, draw_zones_with_touches, Zone};
 
+mod block_timeline;
 mod chart;
+pub(crate) mod rpe_block;
+pub mod rpe_next_block;
+pub mod rpen_scene;
+pub mod rpen_skin;
 pub use chart::{Chart, ChartExtra, ChartSettings, HitSoundMap};
 
 mod effect;
-pub use effect::{Effect, Uniform};
+pub use effect::{Effect, Uniform, EFFECT_RENDER_OPTIMIZED};
 
 mod line;
 pub use line::{GifFrames, JudgeLine, JudgeLineCache, JudgeLineKind, UIElement};
 
+mod hold_body;
 mod note;
 use macroquad::prelude::set_pc_assets_folder;
 pub use note::{BadNote, HitSound, Note, NoteKind, RenderConfig, FADEOUT_TIME};
@@ -52,17 +61,21 @@ pub use object::{CtrlObject, Object};
 
 mod render;
 pub use render::{copy_fbo, internal_id, MSRenderTarget};
+pub(crate) mod render_lifetime;
 
 mod resource;
 pub use resource::{NoteStyle, ParticleEmitter, ResPackInfo, Resource, ResourcePack, BUFFER_SIZE, DPI_VALUE};
+
+mod mod_icon;
+pub use mod_icon::{ModIcon, ModIcons};
 
 mod smooth;
 pub use smooth::Smooth;
 
 mod tween;
 pub use tween::{
-    easing_from, BezierTween, ClampedTween, GeneralIntTween, IntClampedTween, IntStaticTween, StaticTween, TweenFunction, TweenId, TweenMajor,
-    TweenMinor, TweenRef, Tweenable, TWEEN_FUNCTIONS,
+    bezier_progress, easing_from, BezierTween, ClampedTween, GeneralIntTween, IntClampedTween, IntStaticTween, StaticTween, TweenFunction, TweenId,
+    TweenMajor, TweenMinor, TweenRef, Tweenable, TWEEN_FUNCTIONS,
 };
 
 #[cfg(feature = "video")]
@@ -137,6 +150,11 @@ impl BpmList {
             elements.push((now_beats, time, bpm));
         }
         BpmList { elements, cursor: 0 }
+    }
+
+    /// Read-only (beat, time, BPM) keyframes for chart analysis.
+    pub fn elements(&self) -> &[(f64, f64, f64)] {
+        &self.elements
     }
 
     /// Get the time in seconds for a given beats

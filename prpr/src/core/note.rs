@@ -1,6 +1,6 @@
 use super::{chart::ChartSettings, BpmList, CtrlObject, JudgeLine, Matrix, Object, Point, Resource};
+use crate::extensions::HoldBodyLayout;
 pub use crate::{
-    config::Mods,
     judge::{HitSound, JudgeStatus},
     parse::RPE_HEIGHT,
 };
@@ -8,7 +8,76 @@ use macroquad::prelude::*;
 
 const HOLD_PARTICLE_INTERVAL: f64 = 0.15;
 pub const FADEOUT_TIME: f64 = 0.16;
+#[cfg(all(test, target_os = "windows"))]
+#[path = "note/hold_rendering_tests.rs"]
+mod hold_rendering_tests;
 const BAD_TIME: f64 = 0.5;
+
+fn note_head_base(height: f64, line_height: f64, speed: f64, aspect: f32, holding: bool) -> f32 {
+    if holding {
+        0.
+    } else {
+        ((height - line_height) / aspect as f64 * speed) as f32
+    }
+}
+
+#[cfg(test)]
+mod debug_geometry_tests {
+    use super::*;
+    use crate::core::{AnimFloat, Keyframe};
+
+    #[test]
+    fn head_tracks_scroll_and_stays_on_line_after_hold_start() {
+        assert_eq!(super::note_head_base(4., 2., 3., 2., false), 3.);
+        assert_eq!(super::note_head_base(4., 3., 3., 2., false), 1.5);
+        assert_eq!(super::note_head_base(4., 2., -3., 2., false), -3.);
+        assert_eq!(super::note_head_base(4., 5., 3., 2., true), 0.);
+    }
+
+    #[test]
+    fn zero_speed_notes_evaluate_distance_controls_at_a_finite_fixed_position() {
+        let mut note = Note {
+            object: Object::default(),
+            kind: NoteKind::Click,
+            hitsound: HitSound::Click,
+            time: 1.,
+            height: 4.,
+            speed: 0.,
+            color: WHITE,
+            fx_color: None,
+            judge_area: 1.,
+            hold_body_speed: None,
+            above: true,
+            multiple_hint: false,
+            fake: false,
+            judge: JudgeStatus::NotJudged,
+        };
+        let curve = AnimFloat::new(vec![Keyframe::new(0., 1., 2), Keyframe::new(100., 2., 2)]);
+        let mut controls = CtrlObject {
+            alpha: curve.clone(),
+            size: curve.clone(),
+            pos: curve.clone(),
+            y: curve.clone(),
+            skew: curve,
+        };
+        for speed in [0., -0.] {
+            note.speed = speed;
+            for line_height in [-100., 0., 100.] {
+                note.init_ctrl_obj(&mut controls, line_height);
+                for track in [&controls.alpha, &controls.size, &controls.pos, &controls.y, &controls.skew] {
+                    assert_eq!(track.time, 0.);
+                    assert_eq!(track.now(), 1.);
+                }
+            }
+        }
+        note.object.translation.1 = AnimFloat::fixed(0.2);
+        note.init_ctrl_obj(&mut controls, 100.);
+        assert!((controls.alpha.time - 90.).abs() < 0.001);
+        note.speed = 2.;
+        note.init_ctrl_obj(&mut controls, 2.);
+        assert!((controls.alpha.time - 945.).abs() < 0.001, "nonzero speed keeps its original distance semantics");
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum NoteKind {
@@ -39,6 +108,9 @@ pub struct Note {
     pub color: Color,
     pub fx_color: Option<Color>,
     pub judge_area: f32,
+    /// Optional body speed, independent of head scrolling (official PGR holds).
+    /// None retains the native RPE integrated-tail behavior.
+    pub hold_body_speed: Option<f64>,
 
     /// From the other side of the line
     pub above: bool,
@@ -81,10 +153,23 @@ fn draw_tex(res: &Resource, texture: Texture2D, order: i8, x: f32, y: f32, color
 }
 fn draw_tex_pts(res: &Resource, texture: Texture2D, order: i8, p: [Point; 4], color: Color, params: DrawTextureParams) {
     let mut p = p.map(|it| res.world_to_screen(it));
-    if p[0].x.min(p[1].x.min(p[2].x.min(p[3].x))) > 1.
-        || p[0].x.max(p[1].x.max(p[2].x.max(p[3].x))) < -1.
-        || p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) > 1.
-        || p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) < -1.
+    let visible = p.map(|point| {
+        if res.config.practice_active {
+            let ui = res
+                .config
+                .practice
+                .view
+                .chart_to_screen(vec2(if res.config.flip_x() { -point.x } else { point.x }, -point.y));
+            Point::new(ui.x, ui.y)
+        } else {
+            point
+        }
+    });
+    if !res.projected_chart
+        && (visible[0].x.min(visible[1].x.min(visible[2].x.min(visible[3].x))) > 1.
+            || visible[0].x.max(visible[1].x.max(visible[2].x.max(visible[3].x))) < -1.
+            || visible[0].y.min(visible[1].y.min(visible[2].y.min(visible[3].y))) > 1.
+            || visible[0].y.max(visible[1].y.max(visible[2].y.max(visible[3].y))) < -1.)
     {
         return;
     }
@@ -129,6 +214,21 @@ fn draw_center(res: &Resource, tex: Texture2D, order: i8, scale: f32, color: Col
 }
 
 impl Note {
+    fn hold_tail_height(&self, res: &Resource, visual_speed: f64, head: f64, integrated_tail: f64) -> f64 {
+        let end = match self.kind {
+            NoteKind::Hold { end_time, .. } => end_time,
+            _ => self.time,
+        };
+        super::hold_body::tail_height(
+            head,
+            self.time,
+            end,
+            res.time,
+            self.hold_body_speed.map(|v| v / res.aspect_ratio as f64 * visual_speed),
+            integrated_tail,
+            res.config.legacy_hold_rendering,
+        )
+    }
     pub fn rotation(&self, line: &JudgeLine) -> f32 {
         line.object.rotation.now() + if self.above { 0. } else { 180. }
     }
@@ -140,14 +240,14 @@ impl Note {
 
     pub fn update(&mut self, res: &mut Resource, parent_rot: f32, parent_tr: &Matrix, ctrl_obj: &mut CtrlObject, line_height: f64) {
         self.object.set_time(res.time);
-        if let Some(color) = if let JudgeStatus::Hold(perfect, at, ..) = &mut self.judge {
+        if let Some(color) = if let JudgeStatus::Hold(perfect, at, _, _, _, grade) = &mut self.judge {
             if res.time > *at {
                 *at += HOLD_PARTICLE_INTERVAL / res.config.speed as f64;
                 Some(self.fx_color.unwrap_or_else(|| {
                     if *perfect {
-                        res.res_pack.info.fx_perfect()
+                        res.config.judge_grading.color(*grade as usize, res.res_pack.info.fx_perfect())
                     } else {
-                        res.res_pack.info.fx_good()
+                        res.config.judge_grading.color(*grade as usize, res.res_pack.info.fx_good())
                     }
                 }))
             } else {
@@ -169,7 +269,29 @@ impl Note {
     }
 
     fn init_ctrl_obj(&self, ctrl_obj: &mut CtrlObject, line_height: f64) {
-        ctrl_obj.set_height((self.height - line_height + self.object.translation.1.now() as f64 / self.speed) * RPE_HEIGHT as f64 / 2.);
+        let offset = self.object.translation.1.now() as f64;
+        // A zero-speed note is fixed to its line: its scroll distance is zero.
+        // In particular, the usual 0 / 0 offset must not poison all controls.
+        let distance = if self.speed == 0. {
+            offset
+        } else {
+            self.height - line_height + offset / self.speed
+        };
+        ctrl_obj.set_height(distance * RPE_HEIGHT as f64 / 2.);
+    }
+
+    fn visual_speed(&self, res: &Resource, ctrl_obj: &CtrlObject) -> f64 {
+        self.speed * res.config.flow_speed as f64 * ctrl_obj.y.now_opt().unwrap_or(1.) as f64
+    }
+
+    /// Debug overlays share scrolling, controls, incline and hold-head anchoring
+    /// with rendering; Object::now alone leaves the overlay on the judge line.
+    pub fn debug_transform(&self, res: &Resource, ctrl_obj: &mut CtrlObject, line_height: f64, incline_sin: f32) -> (Matrix, f64) {
+        self.init_ctrl_obj(ctrl_obj, line_height);
+        let speed = self.visual_speed(res, ctrl_obj);
+        let base =
+            note_head_base(self.height, line_height, speed, res.aspect_ratio, matches!(self.kind, NoteKind::Hold { .. }) && res.time >= self.time);
+        (self.now_transform(res, ctrl_obj, base, incline_sin), speed)
     }
 
     pub fn now_transform(&self, res: &Resource, ctrl_obj: &CtrlObject, base: f32, incline_sin: f32) -> Matrix {
@@ -188,7 +310,16 @@ impl Note {
         } else {
             scale.y = 1.0;
         };
-        self.object.now_rotation().append_nonuniform_scaling(&scale).append_translation(&tr)
+        let mut shear = Matrix::identity();
+        if !matches!(self.kind, NoteKind::Hold { .. }) {
+            // RPEN skew is positionX * distanceControl (degrees), not a line rotation.
+            let slope = (self.object.translation.0.now() * 675. * ctrl_obj.skew.now_opt().unwrap_or(0.))
+                .to_radians()
+                .tan()
+                * if self.above { -1. } else { 1. };
+            shear[(0, 1)] = if scale.x.abs() > 1e-9 { slope * scale.y / scale.x } else { 0. };
+        }
+        self.object.now_rotation().append_nonuniform_scaling(&scale).append_translation(&tr) * shear
     }
 
     pub fn render(&self, res: &mut Resource, config: &mut RenderConfig, bpm_list: &mut BpmList) {
@@ -213,6 +344,11 @@ impl Note {
         } else {
             1.0
         }) * res.note_width;
+        let hold_layout = if is_hold {
+            crate::extensions::hold_body_layout()
+        } else {
+            HoldBodyLayout::ResourcePack
+        };
         let ctrl_obj = &mut config.ctrl_obj;
         self.init_ctrl_obj(ctrl_obj, config.line_height);
         let mut color = Color {
@@ -223,7 +359,7 @@ impl Note {
         // Phira Pro 谱面流速：只等比缩放音符的**视觉**流速。`line_height` 与 `height` 都乘在
         // 同一个 `spd` 上，所以两者差值 `base` 也跟着等比放大，音符看起来更快/更慢地接近判定线；
         // 判定时间、音乐与音调完全不受影响。
-        let spd = self.speed * res.config.flow_speed as f64 * ctrl_obj.y.now_opt().unwrap_or(1.) as f64;
+        let spd = self.visual_speed(res, ctrl_obj);
 
         let line_height = config.line_height / res.aspect_ratio as f64 * spd;
         let height = self.height / res.aspect_ratio as f64 * spd;
@@ -235,7 +371,12 @@ impl Note {
             match self.kind {
                 NoteKind::Hold { end_time: _, end_height } => {
                     let end_height = end_height / res.aspect_ratio as f64 * spd;
-                    end_height - line_height
+                    let head = if res.time >= self.time { 0. } else { height - line_height };
+                    let tail = self.hold_tail_height(res, spd, head, end_height - line_height);
+                    match hold_layout {
+                        HoldBodyLayout::Percy { tail_offset } => super::hold_body::percy_tail(tail as f32, 2. * scale, tail_offset) as f64,
+                        _ => tail,
+                    }
                 }
                 _ => height - line_height,
             }
@@ -253,24 +394,9 @@ impl Note {
         } else {
             &res.res_pack.note_style
         };
-        // Phira Pro 上/下隐强度：0 表示沿用官方表现（按 Bad 判定窗口计时渐变）；
-        // 大于 0 时改用「高度」（音符距判定线的距离 `base`，单位是判定区高度）来渐变。
-        let fade = res.config.fade_strength as f64;
-        let mod_alpha = if res.config.has_mod(Mods::FADE_OUT) {
-            if fade > 0. {
-                (base / fade).clamp(0., 1.)
-            } else {
-                ((self.time - res.time - res.windows.bad) / res.windows.bad).clamp(0., 1.)
-            }
-        } else if res.config.has_mod(Mods::FADE_IN) {
-            if fade > 0. {
-                (1. - base / fade).clamp(0., 1.)
-            } else {
-                (1. - (self.time - res.time - res.windows.bad) / res.windows.bad).clamp(0., 1.)
-            }
-        } else {
-            1.
-        };
+        // Hidden mods now use opaque screen covers, shared across all lines.
+        // Keep the chart's own note alpha, without a second timing fade.
+        let mod_alpha = 1.0_f64;
         let draw = |res: &mut Resource, tex: Texture2D| {
             let mut color = color;
             if !config.draw_below {
@@ -305,38 +431,75 @@ impl Note {
 
                     let h = if self.time <= res.time { line_height } else { height };
                     let bottom = (h - line_height) as f32;
-                    let top = (end_height - line_height) as f32;
+                    let real_top = self.hold_tail_height(res, spd, bottom as f64, end_height - line_height) as f32;
+                    let top = match hold_layout {
+                        HoldBodyLayout::Percy { tail_offset } => super::hold_body::percy_tail(real_top, 2. * scale, tail_offset),
+                        _ => real_top,
+                    };
+                    let body_visible = !matches!(hold_layout, HoldBodyLayout::Percy { .. }) || top > bottom;
+                    // Once the visible tail reaches the head, hide the hold while
+                    // the judgement system continues using the original end time.
+                    if !body_visible && res.time >= self.time {
+                        return;
+                    }
                     let tex = &style.hold;
                     let ratio = style.hold_ratio();
-                    // body
-                    // TODO (end_height - height) is not always total height
-                    draw_tex(
-                        res,
-                        **(if res.res_pack.info.hold_repeat {
-                            style.hold_body.as_ref().unwrap()
-                        } else {
-                            tex
-                        }),
-                        order,
-                        -scale,
-                        bottom,
-                        color,
-                        DrawTextureParams {
-                            source: Some({
-                                if res.res_pack.info.hold_repeat {
-                                    let hold_body = style.hold_body.as_ref().unwrap();
-                                    let width = hold_body.width();
-                                    let height = hold_body.height();
-                                    Rect::new(0., 0., 1., (top - bottom) / scale / 2. * width / height)
-                                } else {
-                                    style.hold_body_rect()
-                                }
+                    // The optional layout anchors the first tile to the tail.
+                    // Keep the resource-pack path unchanged as the default.
+                    let tile_from_tail = hold_layout == HoldBodyLayout::TileFromTail;
+                    let repeats = if tile_from_tail {
+                        let body_aspect = style.hold_body_rect().h * tex.height() / tex.width();
+                        super::hold_body::tail_tile_repeats(top - bottom, 2. * scale, body_aspect)
+                    } else {
+                        None
+                    };
+                    if !body_visible {
+                        // A short hold may have only its head visible before the hit.
+                    } else if let Some(repeats) = repeats {
+                        // UV zero is at the tail. The last repeat is cropped at the head.
+                        draw_tex(
+                            res,
+                            **style.tail_tile_texture(),
+                            order,
+                            -scale,
+                            bottom,
+                            color,
+                            DrawTextureParams {
+                                source: Some(Rect::new(0., 0., 1., repeats)),
+                                dest_size: Some(vec2(scale * 2., top - bottom)),
+                                ..Default::default()
+                            },
+                            false,
+                        );
+                    } else {
+                        draw_tex(
+                            res,
+                            **(if res.res_pack.info.hold_repeat {
+                                style.hold_body.as_ref().unwrap()
+                            } else {
+                                tex
                             }),
-                            dest_size: Some(vec2(scale * 2., top - bottom)),
-                            ..Default::default()
-                        },
-                        false,
-                    );
+                            order,
+                            -scale,
+                            bottom,
+                            color,
+                            DrawTextureParams {
+                                source: Some({
+                                    if res.res_pack.info.hold_repeat {
+                                        let hold_body = style.hold_body.as_ref().unwrap();
+                                        let width = hold_body.width();
+                                        let height = hold_body.height();
+                                        Rect::new(0., 0., 1., (top - bottom) / scale / 2. * width / height)
+                                    } else {
+                                        style.hold_body_rect()
+                                    }
+                                }),
+                                dest_size: Some(vec2(scale * 2., top - bottom)),
+                                ..Default::default()
+                            },
+                            false,
+                        );
+                    }
                     // head
                     if res.time < self.time || res.res_pack.info.hold_keep_head {
                         let r = style.hold_head_rect();
@@ -357,6 +520,9 @@ impl Note {
                         );
                     }
                     // tail
+                    if !body_visible {
+                        return;
+                    }
                     let r = style.hold_tail_rect();
                     let hf = vec2(scale, r.h / r.w * scale * ratio);
                     draw_tex(
@@ -408,7 +574,10 @@ impl BadNote {
                 },
                 self.kind.order(),
                 res.note_width,
-                Color::new(0.423529, 0.262745, 0.262745, ((self.time - res.time).max(-1.) / BAD_TIME + 1.) as f32),
+                Color {
+                    a: ((self.time - res.time).max(-1.) / BAD_TIME + 1.) as f32,
+                    ..res.config.judge_grading.color(2, Color::new(0.423529, 0.262745, 0.262745, 1.))
+                },
             );
         });
         true

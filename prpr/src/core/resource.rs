@@ -1,4 +1,4 @@
-use super::{MSRenderTarget, Matrix, Point, NOTE_WIDTH_RATIO_BASE};
+use super::{MSRenderTarget, Matrix, ModIcon, ModIcons, Point, NOTE_WIDTH_RATIO_BASE};
 use crate::{
     config::{Config, JudgeWindows},
     ext::{create_audio_manger, nalgebra_to_glm, SafeTexture},
@@ -146,9 +146,34 @@ pub struct NoteStyle {
     pub drag: SafeTexture,
     pub hold_body: Option<SafeTexture>,
     pub hold_atlas: (u16, u16),
+    tiled_hold_body: std::cell::OnceCell<SafeTexture>,
 }
 
 impl NoteStyle {
+    /// Build a repeatable body texture only when a tiling layout needs it.
+    fn make_hold_body(&self) -> SafeTexture {
+        // Finish pending draws before the texture readback changes GL bindings.
+        unsafe { get_internal_gl() }.flush();
+        let pixels = self.hold.get_texture_data();
+        let width = self.hold.width() as u16;
+        let height = self.hold.height() as u16;
+        let atlas = self.hold_atlas;
+        let body = Texture2D::from_rgba8(
+            width,
+            height - atlas.0 - atlas.1,
+            &pixels.bytes[(atlas.0 as usize * width as usize * 4)..(pixels.bytes.len() - atlas.1 as usize * width as usize * 4)],
+        );
+        body.raw_miniquad_texture_handle()
+            .set_wrap(unsafe { get_internal_gl() }.quad_context, TextureWrap::Repeat);
+        SafeTexture::from(body).with_filter(GL_LINEAR)
+    }
+
+    pub fn tail_tile_texture(&self) -> &SafeTexture {
+        self.hold_body
+            .as_ref()
+            .unwrap_or_else(|| self.tiled_hold_body.get_or_init(|| self.make_hold_body()))
+    }
+
     pub fn verify(&self) -> Result<()> {
         if self.hold_atlas.0.saturating_add(self.hold_atlas.1) as f32 >= self.hold.height() {
             bail!("Invalid atlas");
@@ -209,7 +234,7 @@ impl ResourcePack {
     pub async fn load(fs: &mut dyn FileSystem) -> Result<Self> {
         macro_rules! load_tex {
             ($path:literal) => {
-                SafeTexture::from(image::load_from_memory(&fs.load_file($path).await.with_context(|| format!("Missing {}", $path))?)?)
+                SafeTexture::from(crate::loading_cpu::image(fs.load_file($path).await.with_context(|| format!("Missing {}", $path))?).await?)
                     .with_filter(GL_LINEAR)
             };
         }
@@ -222,6 +247,7 @@ impl ResourcePack {
             drag: load_tex!("drag.png"),
             hold_body: None,
             hold_atlas: info.hold_atlas,
+            tiled_hold_body: Default::default(),
         };
         note_style.verify()?;
         let mut note_style_mh = NoteStyle {
@@ -231,6 +257,7 @@ impl ResourcePack {
             drag: load_tex!("drag_mh.png"),
             hold_body: None,
             hold_atlas: info.hold_atlas_mh,
+            tiled_hold_body: Default::default(),
         };
         note_style_mh.verify()?;
 
@@ -252,38 +279,25 @@ impl ResourcePack {
             get_body(&mut note_style);
             get_body(&mut note_style_mh);
         }
-        let hit_fx = image::load_from_memory(&fs.load_file("hit_fx.png").await.context("Missing hit_fx.png")?)?.into();
+        let hit_fx = crate::loading_cpu::image(fs.load_file("hit_fx.png").await.context("Missing hit_fx.png")?)
+            .await?
+            .into();
 
         macro_rules! load_clip {
-            ($path:literal) => {
-                if let Some(sfx) = fs
-                    .load_file(format!("{}.ogg", $path).as_str())
-                    .await
-                    .ok()
-                    .map(|it| AudioClip::new(it))
-                    .transpose()?
-                {
-                    sfx
-                } else if let Some(sfx) = fs
-                    .load_file(format!("{}.wav", $path).as_str())
-                    .await
-                    .ok()
-                    .map(|it| AudioClip::new(it))
-                    .transpose()?
-                {
-                    sfx
-                } else if let Some(sfx) = fs
-                    .load_file(format!("{}.mp3", $path).as_str())
-                    .await
-                    .ok()
-                    .map(|it| AudioClip::new(it))
-                    .transpose()?
-                {
-                    sfx
+            ($path:literal) => {{
+                // Missing-file fallback order remains ogg, wav, mp3, asset.
+                // A present but invalid clip still returns its decode error.
+                let bytes = if let Ok(bytes) = fs.load_file(concat!($path, ".ogg")).await {
+                    bytes
+                } else if let Ok(bytes) = fs.load_file(concat!($path, ".wav")).await {
+                    bytes
+                } else if let Ok(bytes) = fs.load_file(concat!($path, ".mp3")).await {
+                    bytes
                 } else {
-                    AudioClip::new(load_file(format!("{}.ogg", $path).as_str()).await?)?
-                }
-            };
+                    load_file(concat!($path, ".ogg")).await?
+                };
+                crate::loading_cpu::audio(bytes).await?
+            }};
         }
 
         Ok(Self {
@@ -371,33 +385,52 @@ impl ParticleEmitter {
     }
 }
 
-type NoteBufferMap = BTreeMap<(i8, GLuint), Vec<(Vec<Vertex>, Vec<u16>)>>;
+#[derive(Default)]
+struct NoteMeshes {
+    meshes: Vec<(Vec<Vertex>, Vec<u16>)>,
+    current: usize,
+}
+
+type NoteBufferMap = BTreeMap<(i8, GLuint), NoteMeshes>;
 
 #[derive(Default)]
 pub struct NoteBuffer(NoteBufferMap);
 
 impl NoteBuffer {
     pub fn push(&mut self, key: (i8, GLuint), vertices: [Vertex; 4]) {
-        let meshes = self.0.entry(key).or_default();
-        if meshes.last().is_none_or(|it| it.0.len() + 4 > MAX_SIZE * 4) {
-            meshes.push(Default::default());
+        let batch = self.0.entry(key).or_default();
+        if batch.meshes.get(batch.current).is_some_and(|it| it.0.len() + 4 > MAX_SIZE * 4) {
+            batch.current += 1;
         }
-        let last = meshes.last_mut().unwrap();
+        if batch.current == batch.meshes.len() {
+            batch.meshes.push(Default::default());
+        }
+        let last = &mut batch.meshes[batch.current];
         let i = last.0.len() as u16;
         last.0.extend_from_slice(&vertices);
         last.1.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
     }
 
     pub fn draw_all(&mut self) {
-        let mut gl = unsafe { get_internal_gl() };
-        gl.flush();
-        let gl = gl.quad_gl;
+        // Continue the current target; geometry recording snapshots draw state.
+        let gl = unsafe { get_internal_gl() }.quad_gl;
         gl.draw_mode(DrawMode::Triangles);
-        for ((_, tex_id), meshes) in std::mem::take(&mut self.0).into_iter() {
-            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe { Texture::from_raw_id(tex_id, miniquad::TextureFormat::RGBA8) })));
-            for mesh in meshes {
-                gl.geometry(&mesh.0, &mesh.1);
+        // Retain per-texture allocations across frames. GL copies geometry
+        // while recording it; clearing these buffers doesn't alter queued draws.
+        for ((_, tex_id), batch) in &mut self.0 {
+            if batch.meshes.first().is_none_or(|mesh| mesh.0.is_empty()) {
+                continue;
             }
+            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe { Texture::from_raw_id(*tex_id, miniquad::TextureFormat::RGBA8) })));
+            for mesh in &mut batch.meshes {
+                if mesh.0.is_empty() {
+                    break;
+                }
+                gl.geometry(&mesh.0, &mesh.1);
+                mesh.0.clear();
+                mesh.1.clear();
+            }
+            batch.current = 0;
         }
     }
 }
@@ -423,7 +456,7 @@ pub struct Resource {
     pub background: SafeTexture,
     pub illustration: SafeTexture,
     pub icons: [SafeTexture; 8],
-    pub mod_icons: [SafeTexture; 7],
+    pub mod_icons: ModIcons,
     pub res_pack: ResourcePack,
     pub player: SafeTexture,
     pub icon_back: SafeTexture,
@@ -436,6 +469,7 @@ pub struct Resource {
 
     pub audio: AudioManager,
     pub music: AudioClip,
+    pub(crate) hide_covers: [Option<SafeTexture>; 2],
     pub track_length: f64,
     pub sfx_click: Sfx,
     pub sfx_drag: Sfx,
@@ -444,7 +478,11 @@ pub struct Resource {
     pub extra_sfxs: SfxMap,
 
     pub chart_target: Option<MSRenderTarget>,
+    pub(crate) chart_render_policy: super::render_lifetime::Policy,
+    pub(crate) snapshot_blit_sources: Vec<(miniquad::RenderPass, bool)>,
+
     pub no_effect: bool,
+    pub projected_chart: bool,
 
     pub note_buffer: RefCell<NoteBuffer>,
 
@@ -474,17 +512,12 @@ impl Resource {
             "rank/phi.png"
         ])
     }
-    pub async fn load_mod_icons() -> Result<[SafeTexture; 7]> {
-        // FLIP_X, FADE_OUT, FADE_IN, NIGHTCORE, RAINBOW, AUTOPLAY, NO_SHADER
-        Ok(loads![
-            "mod/flip_x.png",
-            "mod/fade_out.png",
-            "mod/fade_in.png",
-            "mod/nightcore.png",
-            "mod/rainbow.png",
-            "mod/autoplay.png",
-            "mod/no-shader.png"
-        ])
+    pub async fn load_mod_icons() -> Result<ModIcons> {
+        let mut icons = Vec::with_capacity(ModIcon::PATHS.len());
+        for path in ModIcon::PATHS {
+            icons.push(Texture2D::from_image(&load_image(path).await?).into());
+        }
+        Ok(icons.try_into().unwrap_or_else(|_| unreachable!("fixed Mod icon count")))
     }
 
     pub async fn new(
@@ -504,21 +537,24 @@ impl Resource {
         let res_pack = ResourcePack::from_path(config.res_pack_path.as_ref())
             .await
             .context("Failed to load resource pack")?;
+        // Start from the requested ratio; update_size applies adaptive fitting
+        // to the actual scene viewport before drawing or processing input.
+        let (aspect_ratio, _) = crate::viewport::playfield(crate::ext::get_viewport(), info.aspect_ratio, config.aspect_ratio, true);
         let camera = Camera2D {
             target: vec2(0., 0.),
-            zoom: vec2(1., -config.aspect_ratio.unwrap_or(info.aspect_ratio)),
+            zoom: vec2(1., -aspect_ratio),
             ..Default::default()
         };
 
         let mut audio = create_audio_manger(&config)?;
-        let music = AudioClip::new(fs.load_file(&info.music).await?)?;
+        let music = crate::loading_cpu::audio(fs.load_file(&info.music).await?).await?;
+        let hide_covers = super::hide_cover::load(&config);
         let track_length = music.length();
         let buffer_size = Some(BUFFER_SIZE);
         let sfx_click = audio.create_sfx(res_pack.sfx_click.clone(), buffer_size)?;
         let sfx_drag = audio.create_sfx(res_pack.sfx_drag.clone(), buffer_size)?;
         let sfx_flick = audio.create_sfx(res_pack.sfx_flick.clone(), buffer_size)?;
 
-        let aspect_ratio = config.aspect_ratio.unwrap_or(info.aspect_ratio);
         let note_width = config.note_scale * NOTE_WIDTH_RATIO_BASE as f32;
         let note_scale = config.note_scale;
 
@@ -550,7 +586,7 @@ impl Resource {
             mod_icons: Self::load_mod_icons().await?,
             res_pack,
             player: if let Some(player) = player { player } else { load_tex!("player.jpg") },
-            icon_back: load_tex!("back.png"),
+            icon_back: load_tex!("back.png").with_mipmap(),
             icon_retry: load_tex!("retry.png").with_mipmap(),
             icon_resume: load_tex!("resume.png"),
             icon_proceed: load_tex!("proceed.png").with_mipmap(),
@@ -561,13 +597,18 @@ impl Resource {
             audio,
             music,
             track_length,
+            hide_covers,
             sfx_click,
             sfx_drag,
             sfx_flick,
             extra_sfxs: SfxMap::new(),
 
             chart_target: None,
+            chart_render_policy: super::render_lifetime::Policy::LEGACY,
+            snapshot_blit_sources: Vec::new(),
+
             no_effect,
+            projected_chart: false,
 
             note_buffer: RefCell::new(NoteBuffer::default()),
 
@@ -592,37 +633,39 @@ impl Resource {
     }
 
     pub fn update_size(&mut self, vp: (i32, i32, i32, i32)) -> bool {
-        if self.last_vp == vp {
+        let (aspect_ratio, fitted) = crate::viewport::playfield(vp, self.info.aspect_ratio, self.config.aspect_ratio, self.info.force_aspect_ratio);
+        let resized = self.last_vp != vp;
+        let needs_target = !self.no_effect || self.config.sample_count != 1;
+        let target_changed = needs_target != self.chart_target.is_some();
+        if !resized
+            && !target_changed
+            && self.aspect_ratio == aspect_ratio
+            && self.camera.zoom.y == -aspect_ratio
+            && self.camera.viewport == Some(fitted)
+        {
             return false;
         }
         self.last_vp = vp;
-        if !self.no_effect || self.config.sample_count != 1 {
-            self.chart_target = Some(MSRenderTarget::new((vp.2 as u32, vp.3 as u32), self.config.sample_count));
+        if resized || target_changed {
+            self.snapshot_blit_sources.clear();
+            self.chart_target = needs_target
+                .then(|| MSRenderTarget::with_policy((vp.2.max(1) as u32, vp.3.max(1) as u32), self.config.sample_count, self.chart_render_policy));
         }
-        fn viewport(aspect_ratio: f32, (x, y, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
-            let w = w as f32;
-            let h = h as f32;
-            let (rw, rh) = {
-                let ew = h * aspect_ratio;
-                if ew > w {
-                    let eh = w / aspect_ratio;
-                    (w, eh)
-                } else {
-                    (ew, h)
-                }
-            };
-            (x + ((w - rw) / 2.).round() as i32, y + ((h - rh) / 2.).round() as i32, rw as i32, rh as i32)
-        }
-        let aspect_ratio = self.config.aspect_ratio.unwrap_or(self.info.aspect_ratio);
-        if self.info.force_aspect_ratio {
-            self.aspect_ratio = aspect_ratio;
-            self.camera.viewport = Some(viewport(aspect_ratio, vp));
-        } else {
-            self.aspect_ratio = aspect_ratio.min(vp.2 as f32 / vp.3 as f32);
-            self.camera.zoom.y = -self.aspect_ratio;
-            self.camera.viewport = Some(viewport(self.aspect_ratio, vp));
-        };
+        self.aspect_ratio = aspect_ratio;
+        self.camera.zoom.y = -aspect_ratio;
+        self.camera.viewport = Some(fitted);
         true
+    }
+
+    pub(crate) fn invalidate_render_surface(&mut self) {
+        self.last_vp = (-1, -1, -1, -1);
+    }
+
+    pub(crate) fn refresh_chart_render_policy(&mut self, policy: super::render_lifetime::Policy) {
+        if self.chart_render_policy != policy {
+            self.chart_render_policy = policy;
+            self.invalidate_render_surface();
+        }
     }
 
     pub fn world_to_screen(&self, pt: Point) -> Point {

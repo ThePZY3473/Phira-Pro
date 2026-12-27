@@ -1,22 +1,54 @@
 #![allow(unused)]
 
 prpr_l10n::tl_file!("game");
+#[path = "game/failure.rs"]
+mod failure;
+#[path = "game/judgement_details.rs"]
+mod judgement_details;
+#[path = "game/life_bar.rs"]
+mod life_bar;
+#[path = "game/timing_feedback.rs"]
+mod timing_feedback;
+#[path = "game/lifecycle.rs"]
+mod lifecycle;
+#[path = "game/practice.rs"]
+mod practice_controls;
+#[path = "game/ranges.rs"]
+mod practice_ranges;
+#[path = "game/render_layers.rs"]
+mod render_layers;
+#[path = "game/video.rs"]
+mod video;
+mod pass_rate;
+
+#[cfg(test)]
+#[path = "game/chart_loading_tests.rs"]
+mod chart_loading_tests;
+#[cfg(all(test, not(any(target_os = "android", target_env = "ohos"))))]
+#[path = "game/lifecycle_tests.rs"]
+pub(super) mod lifecycle_tests;
 
 use super::{
     draw_background,
-    ending::RecordUpdateState,
+    ending::{RecordUpdateState, RetryOffset},
     loading::{BasicPlayer, SaveFn, UpdateFn, UploadFn},
     request_input, return_input, show_message, take_input, EndingScene, NextScene, Scene,
+};
+use crate::practice::{
+    self,
+    audio::Player as Music,
+    panel::{Action as PracticeAction, Panel as PracticePanel},
+    Bookmark, OriginalNotes, Round, Statistics,
 };
 use crate::{
     bin::BinaryReader,
     config::{Config, Mods},
-    core::{copy_fbo, BadNote, Chart, ChartExtra, Effect, JudgeLineKind, NoteKind, Point, Resource, UIElement, Vector, PGR_FONT},
+    core::{copy_fbo, BadNote, BpmList, Chart, ChartExtra, Effect, JudgeLineKind, Matrix, NoteKind, Point, Resource, UIElement, Vector, PGR_FONT},
     ext::{parse_time, screen_aspect, semi_white, spawn_task, RectExt, SafeTexture, ScaleType},
     fs::FileSystem,
     info::{ChartFormat, ChartInfo},
     judge::{Judge, Judgement, RecentHit},
-    parse::{parse_extra, parse_pec, parse_phigros, parse_rpe, SendChart},
+    parse::{parse_extra_with_bpm, parse_pec, parse_rpe_with_path, SendChart},
     task::Task,
     time::TimeManager,
     ui::{OffsetAnalysisPanel, OffsetPanelAction, OffsetPanelLabels, RectButton, TextPainter, Ui},
@@ -25,8 +57,9 @@ use anyhow::{bail, Context, Result};
 use concat_string::concat_string;
 use inputbox::InputBox;
 use macroquad::{prelude::*, window::InternalGlContext};
-use sasa::{Music, MusicParams};
+use sasa::MusicParams;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     any::Any,
     cell::RefCell,
@@ -88,7 +121,7 @@ thread_local! {
 ///
 /// 样式照搬 Malody 皮肤 "6513_Elaina_PC_4K" 的 `OFFSET_INDICATOR`：
 /// 一条中线参考线 + 停在最近一次命中位置上的下指箭头 + 每次命中留下的竖条残影。
-/// 残影按判定档着色、整体随时间淡出：大 P 用贴图原始的三段渐变，其余档用单色。
+/// 残影按判定档着色、整体随时间淡出：Perfect+ 用贴图原始的三段渐变，其余档用单色。
 /// 配色取自该皮肤的 `info.asm` 与 `shadow0_1.png` 实测值：
 /// 渐变 #99D4EF→#F9CBF7→#FDE7BC、shadow1(#99D4EF)、shadow2(#D7A5C3)、shadow3(#EABE93)。
 /// 指针用皮肤提供的下指箭头贴图 `assets/offset_indicator.png`。
@@ -172,7 +205,7 @@ fn draw_offset_indicator(ui: &mut Ui, res: &Resource, recent: &[RecentHit], top:
         let alpha = (1. - age / FADE) as f32 * MAX_ALPHA;
         let x = to_x(hit.offset);
         let rect = Rect::new(x - MIN_STROKE / 2., cy - BAR_H / 2., MIN_STROKE, BAR_H);
-        if matches!(hit.judgement, Judgement::PerfectPlus) {
+        if matches!(hit.judgement, Judgement::PerfectPlus) && res.config.judge_grading.colors[4].is_none() {
             let mid = rect.y + rect.h * 0.5;
             fill_v(ui, Rect::new(rect.x, rect.y, rect.w, mid - rect.y), C_GRAD_TOP, C_GRAD_MID, alpha);
             fill_v(ui, Rect::new(rect.x, mid, rect.w, rect.y + rect.h - mid), C_GRAD_MID, C_GRAD_BOTTOM, alpha);
@@ -180,8 +213,12 @@ fn draw_offset_indicator(ui: &mut Ui, res: &Resource, recent: &[RecentHit], top:
             let color = match hit.judgement {
                 Judgement::Perfect => C_PERFECT,
                 Judgement::Good => C_GOOD,
+                Judgement::Great => Color::from_hex_rgb(0x80cbc4),
+                Judgement::Ok => Color::from_hex_rgb(0xffb74d),
+                Judgement::Meh => Color::from_hex_rgb(0xff8a65),
                 _ => C_BAD,
             };
+            let color = res.config.judge_grading.color(hit.judgement as usize, color);
             fill_v(ui, rect, color, color, alpha);
         }
     }
@@ -200,21 +237,21 @@ fn draw_offset_indicator(ui: &mut Ui, res: &Resource, recent: &[RecentHit], top:
 
 const PAUSE_CLICK_INTERVAL: f32 = 0.7;
 
-/// 死亡过渡时长：谱面继续前进但逐渐减速的时长（秒）。
-const DEATH_TIME: f64 = 2.;
-/// 死亡过渡结束后，失败遮罩与按钮渐显的时长（秒）。
-const DEATH_FADE: f64 = 0.5;
-
 /// 谱面调试叠加层：判定线的编号 / 线高 / z-index / 类型，以及音符的时间 / 高度 / 类型
 /// 与横向判定范围。移植自上游改版 Phirc Mod++。
 fn debug_overlay(res: &Resource, chart: &Chart, ui: &mut Ui) {
-    /// 与判定用的横向容差同源（见 `prpr::judge`）。
-    const X_DIFF_MAX: f64 = 0.21 / (16. / 9.) * 2.;
     let lines = &chart.lines;
+    let camera = if res.config.practice_active {
+        let view = res.config.practice.view;
+        Matrix::new_translation(&Vector::new(-view.x, -view.y)).append_scaling(view.scale)
+    } else {
+        Matrix::identity()
+    };
     if res.config.chart_debug_line {
         for (id, line) in lines.iter().enumerate() {
             let tr = line.now_transform(res, lines);
-            let pos = tr.transform_point(&Point::new(0., 0.));
+            let pos = camera * debug_screen_transform(res.config.flip_x()) * tr;
+            let pos = pos.transform_point(&Point::new(0., 0.));
             let h = line.height.now();
             // f32 的 ULP：越大说明这个线高在浮点上越不可靠（速度快到丢精度）。
             let ulp = if h == 0. { 0. } else { f32::from_bits(h.to_bits() + 1) - h };
@@ -242,40 +279,201 @@ fn debug_overlay(res: &Resource, chart: &Chart, ui: &mut Ui) {
         }
     }
     if res.config.chart_debug_note {
-        let x_diff = X_DIFF_MAX as f32;
+        let x_diff = crate::judge::X_DIFF_MAX as f32;
+        let limits = res.windows;
+        let tiers = [
+            (limits.bad, Color::new(0.55, 0.55, 0.55, 1.)),
+            (limits.good, Color::new(0.45, 0.72, 1., 1.)),
+            (limits.perfect, res.res_pack.info.fx_perfect()),
+            (limits.perfect_plus, Color::new(1., 0.62, 0.12, 1.)),
+        ];
         for (id, line) in lines.iter().enumerate() {
-            let tr = line.now_transform(res, lines);
+            let tr = camera * debug_screen_transform(res.config.flip_x()) * line.now_transform(res, lines);
+            let line_height = line.height.now() as f64;
+            let incline = line.incline.now_opt().unwrap_or_default().to_radians().sin();
+            let mut ctrl = line.ctrl_obj.borrow().clone();
+            // Sample the real scrolling track so the bands follow speed events.
+            let spans = debug_height_spans_sided(
+                &line.height,
+                res.time,
+                [3, 2, 1, 0].map(|i| limits.early[i]),
+                [3, 2, 1, 0].map(|i| limits.late[i]),
+                res.config.speed as f64,
+            );
             for note in &line.notes {
-                if (note.time - res.time).abs() > 0.35 {
+                if note.fake || matches!(note.judge, crate::judge::JudgeStatus::Judged) || note.object.now_alpha() == 0. {
                     continue;
                 }
-                let mat = tr * note.object.now(res);
-                let pos = mat.transform_point(&Point::new(0., 0.));
-                // 横向判定半宽：与判定逻辑同源（见 `prpr::judge`）。
-                let half = x_diff * note.judge_area;
-                let a = mat.transform_point(&Point::new(-half, 0.));
-                let b = mat.transform_point(&Point::new(half, 0.));
-                // 判定区域画成一整块填充的矩形（不是只描边），按音符类型上色：
-                // tap / hold 淡蓝、flick 淡红、drag 淡黄。
-                let (tint, kind) = match &note.kind {
-                    NoteKind::Click => (Color::new(0.55, 0.78, 1.0, 1.), "click"),
-                    NoteKind::Hold { .. } => (Color::new(0.55, 0.78, 1.0, 1.), "hold"),
-                    NoteKind::Flick => (Color::new(1.0, 0.55, 0.55, 1.), "flick"),
-                    NoteKind::Drag => (Color::new(1.0, 0.9, 0.5, 1.), "drag"),
+                let (note_tr, speed) = note.debug_transform(res, &mut ctrl, line_height, incline);
+                let phigros = res.config.judge_algorithm == crate::config::JudgeAlgorithm::Phigros;
+                let world_scale = crate::ext::get_viewport().2 as f64 / screen_height() as f64 * 5.;
+                let rules = &res.config.phigros_rules;
+                let special_window = if phigros {
+                    match note.kind {
+                        NoteKind::Drag => Some(rules.drag_sides().map(|v| {
+                            v / 1000.
+                                * if res.config.practice_active {
+                                    res.config.practice_multiplier
+                                } else {
+                                    1.
+                                }
+                        })),
+                        NoteKind::Flick => Some([limits.early[1] * rules.flick_sides()[0], limits.late[1] * rules.flick_sides()[1]]),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                let half_h = 0.05;
-                let rect = Rect::new(a.x, pos.y - half_h, b.x - a.x, half_h * 2.);
-                let path = rect.rounded(0.006);
-                ui.fill_path(&path, Color { a: 0.28, ..tint });
-                ui.stroke_path(&path, 0.0015, Color { a: 0.85, ..tint });
-                ui.text(format!("[{id}] t:{:.2} h:{:.0} {kind}", note.time, note.height))
-                    .pos(pos.x, rect.y - 0.004)
+                let note_tiers = special_window.map_or(tiers, |window| {
+                    [
+                        (window[0].max(window[1]), res.res_pack.info.fx_perfect()),
+                        (0., WHITE),
+                        (0., WHITE),
+                        (0., WHITE),
+                    ]
+                });
+                let note_spans = if phigros {
+                    debug_height_spans_sided(
+                        &line.height,
+                        res.time,
+                        special_window.map_or([3, 2, 1, 0].map(|i| limits.early[i]), |w| [w[0], 0., 0., 0.]),
+                        special_window.map_or([3, 2, 1, 0].map(|i| limits.late[i]), |w| [w[1], 0., 0., 0.]),
+                        res.config.speed as f64,
+                    )
+                } else {
+                    spans
+                };
+                let side = Matrix::identity().append_nonuniform_scaling(&Vector::new(1., if note.above { 1. } else { -1. }));
+                let mat = tr * side * note_tr;
+                let pos = mat.transform_point(&Point::new(0., 0.));
+                if !pos.coords.iter().all(|v| v.is_finite()) || pos.x.abs() > 1.3 || pos.y.abs() > 1.3 / res.aspect_ratio {
+                    continue;
+                }
+                let half = if phigros {
+                    (if matches!(note.kind, NoteKind::Drag | NoteKind::Flick) {
+                        rules.special_width
+                    } else {
+                        rules.tap_width
+                    }) as f32
+                        / world_scale as f32
+                        * note.judge_area
+                } else {
+                    x_diff * note.judge_area
+                };
+                let sy = note_tr.transform_vector(&Vector::new(0., 1.)).norm();
+                if !half.is_finite() || half <= 0. || !sy.is_finite() || sy <= f32::EPSILON {
+                    continue;
+                }
+                ui.with(mat, |ui| {
+                    // Outer-to-inner tints and outlines show four timing bands.
+                    // Rectangles stay local so rotations cannot produce a
+                    // negative width or an axis-aligned, stationary box.
+                    for ((window, tint), (early, late)) in note_tiers.iter().zip(note_spans) {
+                        if *window <= 0. {
+                            continue;
+                        }
+                        let factor = speed / res.aspect_ratio as f64 / sy as f64;
+                        let a = (early * factor) as f32;
+                        let b = (late * factor) as f32;
+                        if !a.is_finite() || !b.is_finite() {
+                            continue;
+                        }
+                        let rect = Rect::new(-half, a.min(b), half * 2., (b - a).abs().max(0.001));
+                        ui.fill_rect(rect, Color { a: 0.38, ..*tint });
+                        ui.stroke_path(&rect.rounded(0.), 0.0015, Color { a: 0.9, ..*tint });
+                    }
+                });
+                let label = if let Some(window) = special_window {
+                    format!(
+                        "[{id}] {:.2}s {} -{:.0}/+{:.0}ms",
+                        note.time,
+                        if matches!(note.kind, NoteKind::Drag) { "Drag" } else { "Flick" },
+                        window[0] * 1000.,
+                        window[1] * 1000.
+                    )
+                } else {
+                    format!(
+                        "[{id}] {:.2}s Perfect+ -{:.0}/+{:.0} P -{:.0}/+{:.0} G -{:.0}/+{:.0} B -{:.0}/+{:.0}ms",
+                        note.time,
+                        limits.early[0] * 1000.,
+                        limits.late[0] * 1000.,
+                        limits.early[1] * 1000.,
+                        limits.late[1] * 1000.,
+                        limits.early[2] * 1000.,
+                        limits.late[2] * 1000.,
+                        limits.early[3] * 1000.,
+                        limits.late[3] * 1000.
+                    )
+                };
+                ui.text(label)
+                    .pos(pos.x, pos.y - 0.012)
                     .anchor(0.5, 1.)
                     .size(0.04)
                     .color(WHITE)
                     .draw_using(&PGR_FONT);
             }
         }
+    }
+}
+
+fn debug_screen_transform(flip_x: bool) -> Matrix {
+    Matrix::identity().append_nonuniform_scaling(&Vector::new(if flip_x { -1. } else { 1. }, -1.))
+}
+
+#[cfg(test)]
+fn debug_height_spans(height: &crate::core::AnimFloat, time: f64, windows: [f64; 4], speed: f64) -> [(f64, f64); 4] {
+    debug_height_spans_sided(height, time, windows, windows, speed)
+}
+
+fn debug_height_spans_sided(
+    height: &crate::core::AnimFloat,
+    time: f64,
+    early: [f64; 4],
+    late_windows: [f64; 4],
+    speed: f64,
+) -> [(f64, f64); 4] {
+    let mut sample = height.clone();
+    sample.set_time(time);
+    let center = sample.now() as f64;
+    std::array::from_fn(|i| {
+        let window = early[i];
+        sample.set_time(time - window * speed);
+        let early = sample.now() as f64 - center;
+        sample.set_time(time + late_windows[i] * speed);
+        (early, sample.now() as f64 - center)
+    })
+}
+
+#[cfg(test)]
+mod debug_overlay_tests {
+    use super::*;
+    use crate::core::{AnimFloat, Keyframe};
+
+    #[test]
+    fn timing_bands_follow_speed_events_and_do_not_mutate_chart() {
+        let mut height = AnimFloat::new(vec![Keyframe::new(0., 0., 2), Keyframe::new(1., 2., 2), Keyframe::new(2., 8., 2)]);
+        height.set_time(1.);
+        let spans = debug_height_spans(&height, 1., [0.22, 0.16, 0.08, 0.016], 1.5);
+        assert!((spans[0].0 + 0.66).abs() < 1e-6);
+        assert!((spans[0].1 - 1.98).abs() < 1e-6);
+        assert!(spans[0].0 < spans[1].0 && spans[1].0 < spans[2].0 && spans[2].0 < spans[3].0);
+        assert!(spans[0].1 > spans[1].1 && spans[1].1 > spans[2].1 && spans[2].1 > spans[3].1);
+        assert_eq!(height.time, 1.);
+        assert_eq!(height.now(), 2.);
+    }
+
+    #[test]
+    fn note_debug_uses_chart_flip_below_side_and_rotation() {
+        let rotated = nalgebra::Rotation2::new(std::f32::consts::FRAC_PI_2).to_homogeneous();
+        let below = Matrix::identity().append_nonuniform_scaling(&Vector::new(1., -1.));
+        let moving = Matrix::new_translation(&Vector::new(0.2, 0.4));
+        let p = Point::origin();
+        let above = (debug_screen_transform(false) * rotated * moving).transform_point(&p);
+        let under = (debug_screen_transform(false) * rotated * below * moving).transform_point(&p);
+        let mirrored = (debug_screen_transform(true) * rotated * moving).transform_point(&p);
+        assert!((above.x + 0.4).abs() < 1e-6 && (above.y + 0.2).abs() < 1e-6);
+        assert!((under.x - 0.4).abs() < 1e-6 && (under.y + 0.2).abs() < 1e-6);
+        assert!((mirrored.x - 0.4).abs() < 1e-6);
     }
 }
 
@@ -287,6 +485,10 @@ fn debug_overlay(res: &Resource, chart: &Chart, ui: &mut Ui) {
 fn combo_label(config: &crate::config::Config) -> &str {
     if config.autoplay() {
         "AUTOPLAY"
+    } else if config.show_perfect_combo {
+        // The bundled Phigros font draws a box for U+0020. Its NBSP has a
+        // positive advance and no outline, preserving the intended word gap.
+        "PERFECT\u{a0}COMBO"
     } else if !config.combo_text.is_empty() {
         config.combo_text.as_str()
     } else {
@@ -294,11 +496,28 @@ fn combo_label(config: &crate::config::Config) -> &str {
     }
 }
 
-#[rustfmt::skip]
-#[cfg(record)]
-mod inner;
-#[cfg(record)]
-use inner::*;
+#[cfg(test)]
+mod combo_label_tests {
+    use super::*;
+    use glyph_brush::ab_glyph::{Font, FontArc, ScaleFont};
+
+    #[test]
+    fn perfect_combo_gap_is_blank_in_the_actual_gameplay_font() {
+        let font = FontArc::try_from_slice(include_bytes!("../../../assets/phigros.ttf")).unwrap();
+        let mut config = Config::default();
+        config.show_perfect_combo = true;
+        let label = combo_label(&config);
+        assert_eq!(label.replace('\u{a0}', " "), "PERFECT COMBO");
+        for c in label.chars().filter(|c| c.is_whitespace()) {
+            let id = font.glyph_id(c);
+            assert_ne!(id.0, 0);
+            assert!(font.outline(id).is_none(), "the separator must have no visible outline");
+            assert!(font.as_scaled(32.).h_advance(id) > 0.);
+        }
+        config.mods.insert(Mods::AUTOPLAY);
+        assert_eq!(combo_label(&config), "AUTOPLAY");
+    }
+}
 
 const WAIT_TIME: f64 = 0.5;
 const AFTER_TIME: f64 = 0.7;
@@ -315,6 +534,8 @@ pub struct SimpleRecord {
     pub num_of_notes: u32,
     /// Perfect / Good / Bad / Miss（Perfect+ 已并入 Perfect）。
     pub counts: [u32; 4],
+    pub grade_counts: Option<[u32; 8]>,
+    pub grading: Option<crate::config::JudgeGrading>,
     /// 判定误差分布（早 ← → 晚）。
     pub hist: Vec<u32>,
     /// 本局有效命中的偏差标准差（秒），用于成绩详情页显示「无瑕度」。
@@ -340,6 +561,29 @@ impl SimpleRecord {
     }
 }
 
+/// 上传到 Phira Pro 私服（`api.phira.pro`）的一局成绩载荷。
+///
+/// 字段名与私服契约一致（camelCase）。`notes` 与 `noteCount` 目前都取本局音符总数，
+/// 其中 `noteCount` 是服务端计算 `stdScore` 的分母。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadScore {
+    pub chart: i32,
+    pub perfect: i32,
+    pub good: i32,
+    pub bad: i32,
+    pub miss: i32,
+    pub max_combo: i32,
+    pub mods: i32,
+    pub notes: i32,
+    pub speed: f32,
+    pub std: f32,
+    pub score: i32,
+    pub accuracy: f32,
+    pub full_combo: bool,
+    pub note_count: i32,
+}
+
 fn fmt_time(t: f32) -> String {
     let f = t < 0.;
     let t = t.abs();
@@ -362,8 +606,9 @@ pub enum GameMode {
     Normal,
     TweakOffset,
     Exercise,
-    NoRetry,
+    PassRate,
     View,
+    Course,
 }
 
 #[derive(Clone)]
@@ -375,38 +620,74 @@ enum State {
 }
 
 pub struct GameScene {
+    pass_rate: pass_rate::Session,
+    pass_rate_editor: Option<pass_rate::Editor>,
+    life_bar: life_bar::LifeBar,
     should_exit: bool,
     next_scene: Option<NextScene>,
-    /// 失败（血条或即时死亡）发生的时刻，用于死亡过渡动画。
-    death_time: f64,
+    failure: Option<failure::Failure>,
     /// 本次游玩已经自动重试了几次。
     auto_retry_count: u32,
     /// 断点续练的起始时刻；由 Starting -> BeforeMusic 的转场消费。
     retry_from: Option<f64>,
+    /// Set when the bounded audio command queue rejected a rate change; retried
+    /// each frame until the channel accepts it.
+    pending_music_rate: Option<f64>,
     /// 变速练习：已经完成的圈数。
     practice_loops: u32,
 
     pub mode: GameMode,
+    /// 渲染器模式：只画谱面本体，不画分数/连击/暂停按钮等 HUD。
+    pub hide_ui: bool,
+    /// Only offline export opts into independent HUD indicators.
+    pub(crate) video_indicators: Option<bool>,
+    pub(crate) video_life_bar: bool,
     pub res: Resource,
+    /// Keep the original result-screen backdrop separate from the configurable
+    /// gameplay background blur.
+    ending_background: SafeTexture,
     pub chart: Chart,
     pub judge: Judge,
     pub gl: InternalGlContext<'static>,
     player: Option<BasicPlayer>,
-    chart_bytes: Vec<u8>,
     chart_format: ChartFormat,
     info_offset: f32,
     effects: Vec<Effect>,
     offset_analysis: OffsetAnalysisPanel,
 
     first_in: bool,
+    entered: bool,
+    rendered_first_frame: bool,
+    paused_before_background: Option<bool>,
     exercise_range: Range<f64>,
-    exercise_press: Option<(i8, u64)>,
-    exercise_btns: (RectButton, RectButton),
+    practice_base: practice::base::Base,
+    practice_panel: PracticePanel,
+    practice_progress: practice::adaptive::Progress,
+    practice_last_events: Vec<practice::tools::Event>,
+    practice_tool_touches: Vec<practice::tools::TouchSample>,
+    practice_last_touches: Vec<practice::tools::TouchSample>,
+    practice_tools_return: bool,
+    practice_tools_position: f64,
+    practice_key: String,
+    practice_bookmarks: Vec<Bookmark>,
+    practice_originals: OriginalNotes,
+    practice_statistics: Statistics,
+    practice_partial: bool,
+    practice_target_speed: f32,
+    practice_schedule: Vec<(f64, sasa::AudioClip)>,
+    practice_original_schedule: Vec<(f64, sasa::AudioClip)>,
+    practice_combo: Option<(usize, usize)>,
+    practice_notes: Vec<(f64, f64)>,
+    practice_auto: bool,
+    last_practice_accuracy: Option<f64>,
 
     pub music: Music,
 
     state: State,
     pub last_update_time: f64,
+    replay_frame_delta: Option<f32>,
+    video_entrance: Option<(f32, f32)>,
+    video_progress: Option<f32>,
     pause_rewind: Option<f64>,
     pause_first_time: f32,
 
@@ -424,26 +705,41 @@ pub struct GameScene {
     fps_total_time: f64,
     fps_last_frame_time: f64,
 
-    dead: bool,
 }
 
 macro_rules! reset {
     ($self:ident, $res:expr, $tm:ident) => {{
+        $self.pass_rate.finish();
+        $self.pass_rate.begin();
         $self.bad_notes.clear();
         $self.judge.reset();
+        $self.life_bar.reset();
         $self.chart.reset();
         $self.block_audio.reset();
         $res.judge_line_color = $res.res_pack.info.color_perfect();
         $self.music.pause()?;
         $self.music.seek_to(0.)?;
         $tm.speed = $res.config.speed as _;
+        // The death fade slows the music together with the clock; every reset
+        // (manual retry, auto retry, practice loop) must restore both, otherwise
+        // a retried run plays at the last fade rate.
+        let rate = if $tm.speed.is_finite() { $tm.speed.max(0.01) } else { 1. };
+        $tm.speed = rate;
+        // Native audio uses a bounded queue; retry on later frames if it is full.
+        $self.pending_music_rate = (! $self.music.try_set_playback_rate(rate)).then_some(rate);
         $tm.reset();
         $self.last_update_time = $tm.real_time();
         $self.state = State::Starting;
         $self.fps_frame_count = 0;
         $self.fps_total_time = 0.0;
         $self.fps_last_frame_time = $tm.real_time();
-        $self.dead = false;
+        $self.failure = None;
+        // Notify the recorder immediately, including retries triggered while
+        // rendering the pause menu. No previous attempt survives this reset.
+        $self.judge.set_recording_active(false);
+        if let Some(update) = &mut $self.update_fn {
+            update(0., &mut $res, &mut $self.judge);
+        }
     }};
 }
 
@@ -465,9 +761,10 @@ impl GameScene {
 
     pub fn infer_chart_format(info: &ChartInfo, bytes: &[u8]) -> ChartFormat {
         info.format.clone().unwrap_or_else(|| {
+            let bytes = crate::parse::json_bytes(bytes).trim_ascii_start();
             // 只做无损探测：绝不对整份谱面做 `to_vec()` 复制（巨型谱面可达数百 MB）。
             if bytes.first() == Some(&b'{') {
-                if bytes.windows(6).any(|w| w == b"\"META\"") {
+                if bytes.windows(6).any(|w| w == b"\"META\"") || bytes.windows(9).any(|w| w == b"\"BPMList\"") {
                     ChartFormat::Rpe
                 } else {
                     ChartFormat::Pgr
@@ -481,17 +778,50 @@ impl GameScene {
     }
 
     pub async fn load_chart(fs: &mut dyn FileSystem, info: &ChartInfo) -> Result<(Chart, Vec<u8>, ChartFormat)> {
-        let extra = fs.load_file("extra.json").await.ok().map(String::from_utf8).transpose()?;
-        let extra = if let Some(extra) = extra {
-            parse_extra(&extra, fs).await.context("Failed to parse extra")?
+        Self::load_chart_impl(fs, info, true).await
+    }
+
+    pub async fn load_chart_for_analysis(fs: &mut dyn FileSystem, info: &ChartInfo) -> Result<(Chart, Vec<u8>, ChartFormat)> {
+        Self::load_chart_impl(fs, info, false).await
+    }
+
+    async fn load_chart_impl(fs: &mut dyn FileSystem, info: &ChartInfo, load_textures: bool) -> Result<(Chart, Vec<u8>, ChartFormat)> {
+        let extra = if load_textures {
+            fs.load_file("extra.json").await.ok().map(String::from_utf8).transpose()?
         } else {
-            ChartExtra::default()
+            None
         };
         let mut bytes = Self::load_chart_bytes(fs, info).await.context("Failed to load chart")?;
         let format = Self::infer_chart_format(info, &bytes);
+        let chart_extra = ChartExtra::default();
         let mut chart = match format {
-            ChartFormat::Rpe => parse_rpe(&String::from_utf8_lossy(&bytes), fs, extra, info.use_rpe_170_speed.unwrap_or_default()).await,
-            ChartFormat::Pgr => parse_phigros(&String::from_utf8_lossy(&bytes), extra),
+            ChartFormat::Rpe => {
+                if !load_textures {
+                    crate::parse::parse_rpe_for_analysis(
+                        &String::from_utf8_lossy(&bytes),
+                        fs,
+                        info.use_rpe_170_speed.unwrap_or_default(),
+                        Some(&info.chart),
+                        info.use_rpen.unwrap_or(true),
+                    )
+                    .await
+                } else {
+                    crate::parse::parse_rpe_with_sidecar(
+                        &String::from_utf8_lossy(&bytes),
+                        fs,
+                        &info.chart,
+                        info.use_rpe_170_speed.unwrap_or_default(),
+                        info.use_rpen.unwrap_or(true),
+                        extra.as_deref(),
+                    )
+                    .await
+                }
+            }
+            ChartFormat::Pgr => {
+                let (chart, owned) = crate::parse::parse_phigros_loading(std::mem::take(&mut bytes), chart_extra).await?;
+                bytes = owned;
+                Ok(chart)
+            }
             ChartFormat::Pec => {
                 // 巨型 PEC 谱（可达数百 MB、物量百万级）逐行解析要 2~3 秒。放到后台线程解析，
                 // 主线程只等待结果，加载界面在解析期间保持流畅，不再整帧冻结。
@@ -507,7 +837,7 @@ impl GameScene {
                 .await?;
                 bytes = b;
                 let mut chart = c.0;
-                chart.extra = extra;
+                chart.extra = chart_extra;
                 Ok(chart)
             }
             ChartFormat::Pbc => {
@@ -515,7 +845,20 @@ impl GameScene {
                 r.read()
             }
         }?;
-        chart.load_textures(fs).await?;
+        if let Some(extra) = extra.filter(|_| format != ChartFormat::Rpe) {
+            let bpms = chart.bpm_list.borrow().elements().iter().map(|&(beat, _, bpm)| (beat, bpm)).collect();
+            let mut extra = parse_extra_with_bpm(&extra, fs, Some(BpmList::new(bpms)))
+                .await
+                .context("Failed to parse extra")?;
+            extra.effects.append(&mut chart.extra.effects);
+            extra.global_effects.append(&mut chart.extra.global_effects);
+            #[cfg(feature = "video")]
+            extra.videos.append(&mut chart.extra.videos);
+            chart.extra = extra;
+        }
+        if load_textures {
+            chart.load_textures(fs).await?;
+        }
         chart.settings.hold_partial_cover = info.hold_partial_cover;
         Ok((chart, bytes, format))
     }
@@ -523,7 +866,7 @@ impl GameScene {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         mode: GameMode,
-        info: ChartInfo,
+        mut info: ChartInfo,
         mut config: Config,
         mut fs: Box<dyn FileSystem>,
         player: Option<BasicPlayer>,
@@ -533,30 +876,65 @@ impl GameScene {
         update_fn: Option<UpdateFn>,
         save_fn: Option<SaveFn>,
     ) -> Result<Self> {
+        let ending_background = background.clone();
+        let background = if (config.gameplay_background_blur - 0.5).abs() > 0.0001 {
+            match fs.load_file(&info.illustration).await {
+                Ok(bytes) => {
+                    let image = crate::loading_cpu::illustration_with_blur(bytes, config.gameplay_background_blur).await?;
+                    Texture2D::from_rgba8(image.width as _, image.height as _, &image.blurred).into()
+                }
+                Err(_) => background,
+            }
+        } else {
+            background
+        };
+        if config.fixed_background {
+            info.background_dim = config.background_dim.clamp(0., 1.);
+        }
+        if mode == GameMode::Course {
+            config = crate::course::config(&config);
+        }
+        if config.mods.contains(Mods::MILTHM) {
+            // Each sustained Hold has a single result based on its head.
+            config.hold_tail_judge = false;
+        }
+        config.practice_active = mode == GameMode::Exercise;
         match mode {
             GameMode::TweakOffset => {
                 config.mods.insert(Mods::AUTOPLAY);
             }
-            GameMode::Exercise => {
-                config.mods.remove(Mods::AUTOPLAY);
+            GameMode::PassRate => {
+                config.speed = 1.;
+                config.mods.remove(Mods::NIGHTCORE);
             }
+            GameMode::Exercise => practice::reset_session(&mut config),
             _ => {}
         }
 
+        config.practice.sanitize();
+        config.practice_multiplier = 1.;
+
+        tracing::info!("game loading: parse chart begins");
         let (mut chart, chart_bytes, chart_format) = Self::load_chart(fs.deref_mut(), &info).await?;
-        if !chart.block_areas.is_empty() && !config.block_area_simple {
-            crate::core::prepare_block_effects();
+        info.format = Some(chart_format.clone());
+        crate::extensions::chart_loaded(&chart, &info, &config, &chart_bytes);
+        tracing::info!("game loading: chart parsed; preparing shaders and resources");
+        if chart.has_block_areas() && (!config.block_area_simple || !chart.next_block_areas.is_empty()) {
+            let prepared = crate::core::prepare_block_effects();
+            if !chart.next_block_areas.is_empty() && !prepared {
+                anyhow::bail!("Unable to prepare official noise-area materials for this rpe-next chart");
+            }
         }
         if config.mods.contains(Mods::NO_SHADER) {
             chart.extra.effects.clear();
             chart.extra.global_effects.clear();
         }
-        let effects = std::mem::take(&mut chart.extra.global_effects);
+        let mut effects = std::mem::take(&mut chart.extra.global_effects);
         if config.fxaa {
             chart
                 .extra
                 .effects
-                .push(Effect::new(0.0..f64::INFINITY, include_str!("fxaa.glsl"), Vec::new(), false).unwrap());
+                .push(Effect::new(0.0..f64::INFINITY, None, include_str!("fxaa.glsl"), Vec::new(), false).unwrap());
         }
 
         if config.has_mod(Mods::NIGHTCORE) {
@@ -567,7 +945,7 @@ impl GameScene {
             chart
                 .extra
                 .effects
-                .push(Effect::new(0.0..f64::INFINITY, include_str!("rainbow.glsl"), Vec::new(), false).unwrap());
+                .push(Effect::new(0.0..f64::INFINITY, None, include_str!("rainbow.glsl"), Vec::new(), false).unwrap());
         }
 
         let info_offset = info.offset;
@@ -578,41 +956,142 @@ impl GameScene {
             player.as_ref().and_then(|it| it.avatar.clone()),
             background,
             illustration,
-            chart.extra.effects.is_empty() && effects.is_empty(),
+            chart.extra.effects.is_empty() && effects.is_empty() && !chart.has_rpen_skins(),
         )
         .await
         .context("Failed to load resources")?;
+        crate::diagnostics::session(&res.config, &res.info);
+        tracing::info!("game loading: resources ready, samples={}, shader_pre_render={}", res.config.sample_count, res.config.shader_pre_render);
 
-        // Prepare extra sfx from chart.hitsounds
-        chart.hitsounds.drain().for_each(|(name, clip)| {
-            if let Ok(clip) = res.create_sfx(clip) {
-                res.extra_sfxs.insert(name, clip);
+        let eligible = Self::implicit_msaa_eligible(&chart, &res);
+        res.chart_render_policy = crate::core::render_lifetime::Policy::continuous(eligible, res.config.sample_count);
+
+        crate::core::clear_prepared_block_geometry();
+        if res.config.shader_pre_render {
+            let begun = std::time::Instant::now();
+            unsafe { get_internal_gl() }.flush();
+            res.update_size(crate::ext::get_viewport());
+            if !res.config.block_area_simple && !chart.block_areas.is_empty() {
+                let vp = res.camera.viewport.unwrap_or_else(crate::ext::get_viewport);
+                crate::core::prepare_block_geometry(&chart.block_areas, vp.2.max(1) as usize, vp.3.max(1) as usize, res.aspect_ratio);
+                next_frame().await;
             }
-        });
+            if !res.no_effect {
+                for effect in chart.extra.effects.iter_mut().chain(effects.iter_mut()) {
+                    effect.prepare(*res.background);
+                    next_frame().await;
+                }
+            }
+            tracing::info!("shader loading preparation: {:.1} ms", begun.elapsed().as_secs_f64() * 1000.);
+        }
+
+        let practice_key = if mode == GameMode::Exercise {
+            hex::encode(Sha256::digest(&chart_bytes))
+        } else {
+            String::new()
+        };
+        let practice_bookmarks = if mode == GameMode::Exercise {
+            match practice::bookmarks(&practice_key) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(?e, "practice bookmarks unavailable");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        // The raw source is only needed for the practice key; never keep a
+        // hundreds-of-megabytes chart file alive for the whole session.
+        drop(chart_bytes);
+        let mut practice_originals = if mode == GameMode::Exercise || res.config.mods.intersects(Mods::NOTE_BEHAVIOR) {
+            OriginalNotes::capture(&chart)
+        } else {
+            OriginalNotes(Vec::new())
+        };
+        // Build combo order from the source chart before converting Hold tails.
+        let source_practice_notes = if mode == GameMode::Exercise {
+            let mut notes: Vec<_> = chart
+                .lines
+                .iter()
+                .flat_map(|l| &l.notes)
+                .filter(|n| !n.fake)
+                .map(|n| {
+                    (
+                        n.time,
+                        match n.kind {
+                            NoteKind::Hold { end_time, .. } => end_time,
+                            _ => n.time,
+                        },
+                    )
+                })
+                .collect();
+            notes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            notes
+        } else {
+            Vec::new()
+        };
+        let total_offset = (chart.offset + info_offset + res.config.offset) as f64;
+        let practice_original_schedule = if mode == GameMode::Exercise {
+            Self::correct_schedule(&chart, &res, total_offset)
+        } else {
+            Vec::new()
+        };
+        if mode == GameMode::Exercise {
+            practice_originals.apply(&mut chart, res.config.practice.behavior);
+        } else if res.config.mods.intersects(Mods::NOTE_BEHAVIOR) {
+            practice_originals.apply(&mut chart, res.config.mods.note_behavior());
+        }
+        let practice_schedule = if mode == GameMode::Exercise {
+            Self::correct_schedule(&chart, &res, total_offset)
+        } else {
+            Vec::new()
+        };
+        let practice_target_speed = res.config.speed;
+        res.config.practice_multiplier = res.config.practice.multiplier(res.config.speed);
+        res.windows = res.config.judge_windows();
+        // Prepare extra sfx from chart.hitsounds（谱面里的自定义打击音保留一份，
+        // 谱面渲染导出打击音时还要用）
+        for (name, clip) in chart.hitsounds.iter() {
+            if let Ok(clip) = res.create_sfx(clip.clone()) {
+                res.extra_sfxs.insert(name.clone(), clip);
+            }
+        }
 
         let exercise_range = (chart.offset + info_offset + res.config.offset) as f64..res.track_length;
 
         let mut judge = Judge::new(&chart, res.config.hold_tail_judge);
-        judge.set_hp_amount(res.config.hp_amount);
-        judge.set_hp_scale(res.config.hp_scale);
+        judge.configure_health(&res.config, mode == GameMode::Course);
+        judge.set_grading(res.config.judge_grading);
 
-        let music = Self::new_music(&mut res)?;
+        let music = Self::new_music(&mut res, &practice_schedule)?;
+        tracing::info!("game loading: audio ready");
         crate::core::reset_block_effects();
+
+        let pass_rate = pass_rate::Session::new(&res.config, mode == GameMode::Normal);
+        let pass_rate_editor = (mode == GameMode::PassRate).then(|| pass_rate::Editor::new(res.track_length, pass_rate.data.as_ref()));
         Ok(Self {
+            life_bar: life_bar::LifeBar::default(),
             should_exit: false,
             next_scene: None,
-            death_time: 0.,
+            failure: None,
             auto_retry_count: 0,
             retry_from: None,
+            pending_music_rate: None,
             practice_loops: 0,
 
             mode,
+            hide_ui: false,
+            pass_rate,
+            pass_rate_editor,
+            video_indicators: None,
+            video_life_bar: false,
             res,
+            ending_background,
             chart,
             judge,
             gl: unsafe { get_internal_gl() },
             player,
-            chart_bytes,
             chart_format,
             effects,
             info_offset,
@@ -620,13 +1099,37 @@ impl GameScene {
             offset_analysis: OffsetAnalysisPanel::new(),
 
             first_in: false,
+            entered: false,
+            rendered_first_frame: false,
+            paused_before_background: None,
             exercise_range,
-            exercise_press: None,
-            exercise_btns: (RectButton::new(), RectButton::new()),
+            practice_base: Default::default(),
+            practice_panel: PracticePanel::default(),
+            practice_progress: Default::default(),
+            practice_last_events: Vec::new(),
+            practice_tool_touches: Vec::new(),
+            practice_last_touches: Vec::new(),
+            practice_tools_return: false,
+            practice_tools_position: 0.,
+            practice_key,
+            practice_bookmarks,
+            practice_originals,
+            practice_statistics: Statistics::default(),
+            practice_partial: false,
+            practice_target_speed,
+            practice_schedule,
+            practice_original_schedule,
+            practice_combo: None,
+            practice_notes: source_practice_notes,
+            practice_auto: false,
+            last_practice_accuracy: None,
 
             music,
 
             state: State::Starting,
+            replay_frame_delta: None,
+            video_entrance: None,
+            video_progress: None,
             last_update_time: 0.,
             pause_rewind: None,
             pause_first_time: f32::NEG_INFINITY,
@@ -646,55 +1149,123 @@ impl GameScene {
             fps_total_time: 0.0,
             fps_last_frame_time: 0.0,
 
-            dead: false,
         })
     }
 
-    fn new_music(res: &mut Resource) -> Result<Music> {
-        res.audio.create_music(
-            res.music.clone(),
-            MusicParams {
-                amplifier: res.config.volume_music as _,
-                playback_rate: res.config.speed as _,
-                ..Default::default()
-            },
-        )
+    fn new_music(res: &mut Resource, events: &[(f64, sasa::AudioClip)]) -> Result<Music> {
+        if res.config.practice_active {
+            let (mut player, stream) = practice::audio::Stream::new(
+                res.music.clone(),
+                MusicParams {
+                    amplifier: res.config.music_amplifier(&res.music, res.config.volume_music),
+                    playback_rate: res.config.speed as f64,
+                    ..Default::default()
+                },
+                res.config.volume_sfx,
+                events.to_vec(),
+            );
+            res.audio.add_renderer(stream)?;
+            player.configure_practice(
+                res.config.practice.preserve_pitch,
+                res.config.practice.correct_sound || res.config.has_mod(Mods::PERFECT_SOUND),
+            )?;
+            return Ok(player);
+        }
+        Ok(res
+            .audio
+            .create_music(
+                res.music.clone(),
+                MusicParams {
+                    amplifier: res.config.music_amplifier(&res.music, res.config.volume_music),
+                    playback_rate: res.config.speed as _,
+                    ..Default::default()
+                },
+            )?
+            .into())
     }
 
-    fn touch_scale(&self) -> f32 {
-        (screen_width() / screen_height()) / self.res.aspect_ratio
+    fn correct_schedule(chart: &Chart, res: &Resource, offset: f64) -> Vec<(f64, sasa::AudioClip)> {
+        let mut events: Vec<_> = chart
+            .lines
+            .iter()
+            .flat_map(|l| &l.notes)
+            .filter(|n| !n.fake)
+            .filter_map(|note| {
+                use crate::judge::HitSound;
+                let clip = match &note.hitsound {
+                    HitSound::None => return None,
+                    HitSound::Click => res.res_pack.sfx_click.clone(),
+                    HitSound::Drag => res.res_pack.sfx_drag.clone(),
+                    HitSound::Flick => res.res_pack.sfx_flick.clone(),
+                    HitSound::Custom(name) => chart.hitsounds.get(name)?.clone(),
+                };
+                Some((note.time + offset, clip))
+            })
+            .collect();
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        events
+    }
+
+    fn ui_to_playfield(&self, point: Vec2) -> Vec2 {
+        crate::viewport::map_position(point, self.res.last_vp, self.res.camera.viewport.unwrap_or(self.res.last_vp))
+    }
+
+    fn playfield_to_ui(&self, point: Vec2) -> Vec2 {
+        crate::viewport::map_position(point, self.res.camera.viewport.unwrap_or(self.res.last_vp), self.res.last_vp)
+    }
+
+    fn pause_bounds(aspect_ratio: f32, progress: f32) -> Rect {
+        let bar = 0.015;
+        Rect::new(bar * 2.5 - 1., (-1. + 0.02 * 3.5) / aspect_ratio - (1. - progress) * 0.4, bar * 3., bar * 3.2)
+    }
+
+    fn displayed_pass_rate(&self) -> Option<crate::pass_rate::Segment> {
+        if !self.res.config.show_pass_rate || !matches!(self.mode, GameMode::Normal | GameMode::View) {
+            return None;
+        }
+        let data = self.pass_rate.data.as_ref()?;
+        Some(data.segments[data.index(self.res.time + f64::from(self.offset()))])
     }
 
     fn ui(&mut self, ui: &mut Ui, tm: &mut TimeManager) -> Result<()> {
         let time = tm.now();
-        let p = match self.state {
-            State::Starting => {
-                if time <= Self::BEFORE_TIME {
-                    1. - (1. - time / Self::BEFORE_TIME).powi(3)
-                } else {
-                    1.
+        let p = self.video_entrance.map_or_else(
+            || match self.state {
+                State::Starting => {
+                    if time <= Self::BEFORE_TIME {
+                        1. - (1. - time / Self::BEFORE_TIME).powi(3)
+                    } else {
+                        1.
+                    }
                 }
-            }
-            State::BeforeMusic => 1.,
-            State::Playing => 1.,
-            State::Ending => {
-                let t = time - self.res.track_length - WAIT_TIME;
-                1. - (t / (AFTER_TIME + 0.3)).min(1.).powi(2)
-            }
-        } as f32;
+                State::BeforeMusic => 1.,
+                State::Playing => 1.,
+                State::Ending => {
+                    let t = time - self.ending_start_time();
+                    1. - (t / (AFTER_TIME + 0.3)).min(1.).powi(2)
+                }
+            } as f32,
+            |(_, hud)| hud,
+        );
+        let pass_rate = if tm.paused() { None } else { self.displayed_pass_rate() };
         let res = &mut self.res;
         let eps = 2e-2 / res.aspect_ratio;
         let top = -1. / res.aspect_ratio;
-        let pause_w = 0.015;
-        let pause_h = pause_w * 3.2;
-        let pause_center = Point::new(pause_w * 4.0 - 1., top + eps * 3.5 - (1. - p) * 0.4 + pause_h / 2.);
+        let pause = Self::pause_bounds(res.aspect_ratio, p);
+        let pause_center = Point::new(pause.center().x, pause.center().y);
         if res.config.interactive
             && !tm.paused()
             && self.pause_rewind.is_none()
-            && Judge::get_touches().iter().any(|touch| {
+            && Judge::get_touches_in(res.camera.viewport.unwrap_or(res.last_vp)).iter().any(|touch| {
                 touch.phase == TouchPhase::Started && {
                     let p = touch.position;
-                    let p = Point::new(p.x, p.y);
+                    let mut p = Point::new(p.x, p.y);
+                    if self.chart.camera_follows_chart() {
+                        let Some(inverse) = self.chart.camera_screen_matrix(res.time, res.aspect_ratio).try_inverse() else {
+                            return false;
+                        };
+                        p = inverse.transform_point(&p);
+                    }
                     (pause_center - p).norm() < 0.05
                 }
             })
@@ -712,7 +1283,7 @@ impl GameScene {
                 miniquad::native::set_interceptor_state(false);
             }
         }
-        ui.alpha(res.alpha, |ui| {
+        ui.alpha(res.alpha * self.video_entrance.map_or(1., |(_, hud)| hud), |ui| {
             ui.text("MAGIC BUGFIX TEXT").color(Color::new(0., 0., 0., 0.)).draw();
             if tm.now() as f32 - self.pause_first_time <= PAUSE_CLICK_INTERVAL {
                 ui.fill_circle(pause_center.x, pause_center.y, 0.05, Color::new(1., 1., 1., 0.5));
@@ -727,7 +1298,11 @@ impl GameScene {
             let h = 0.07;
             let score_top = top + eps * 2.2 - (1. - p) * 0.4;
             let score_right = 1. - margin;
-            let score = format!("{:07}", self.judge.score(res.config.has_mod(Mods::NO_COMBO_SCORE)));
+            let score = format!(
+                "{:07}",
+                self.judge
+                    .displayed_score(res.config.has_mod(Mods::NO_COMBO_SCORE), res.config.theoretical_score)
+            );
             let scale_point = legacy_aui.then(|| {
                 let ct = ui.text(&score).size(0.8).measure_using(&PGR_FONT).center();
                 (score_right - ct.x, score_top + ct.y)
@@ -740,13 +1315,30 @@ impl GameScene {
                         .size(0.8)
                         .color(c)
                         .draw_using(&PGR_FONT);
+                    // 准度与「可达最高准确率」上下排，判定详情接在它们下面。
+                    let mut info_top = score_top + h;
                     if res.config.show_acc {
                         ui.text(format!("{:05.2}%", self.judge.real_time_accuracy() * 100.))
-                            .pos(1. - margin, score_top + h)
+                            .pos(1. - margin, info_top)
                             .anchor(1., 0.)
                             .size(0.4)
                             .color(Color { a: c.a * 0.7, ..c })
                             .draw_using(&PGR_FONT);
+                        info_top += 0.045;
+                    }
+                    // 练习模式只打区间内的一小段，`num_of_notes` 仍是整张谱，上限会低得
+                    // 没有意义（区间外的音符永远「未判定」），所以那里不显示。
+                    if res.config.show_max_acc && !res.config.practice_active {
+                        ui.text(format!("MAX {:05.2}%", self.judge.max_accuracy() * 100.))
+                            .pos(1. - margin, info_top)
+                            .anchor(1., 0.)
+                            .size(0.4)
+                            .color(Color { a: c.a * 0.55, ..c })
+                            .draw_using(&PGR_FONT);
+                        info_top += 0.045;
+                    }
+                    if res.config.show_judgement_details {
+                        judgement_details::draw(ui, res.config.judge_grading, self.judge.counts(), score_right, info_top, c.a);
                     }
                 });
 
@@ -755,21 +1347,26 @@ impl GameScene {
                 res,
                 UIElement::Pause,
                 legacy_aui.then(|| (pause_center.x, pause_center.y)),
-                (pause_center.x - pause_w * 1.5, pause_center.y - pause_h / 2.),
+                (pause.x, pause.y),
                 |ui, c| {
-                    let mut r = Rect::new(pause_center.x - pause_w * 1.5, pause_center.y - pause_h / 2., pause_w, pause_h);
-                    ui.fill_rect(r, c);
-                    r.x += pause_w * 2.;
-                    ui.fill_rect(r, c);
+                    crate::ui::draw_pause_icon(ui, pause, c);
+                    if let Some(segment) = pass_rate {
+                        pass_rate::draw_hud(ui, segment, pause, c);
+                    }
                 },
             );
-            if self.judge.combo() >= 3 {
+            let displayed_combo = if res.config.show_perfect_combo {
+                self.judge.perfect_combo()
+            } else {
+                self.judge.combo()
+            };
+            if !res.config.hp_mode && displayed_combo >= 3 {
                 if legacy_aui {
                     let combo_top = top + eps * 2. - (1. - p) * 0.4;
                     let btm = self
                         .chart
                         .with_element(ui, res, UIElement::ComboNumber, None, (0., combo_top + unit_h / 2.), |ui, c| {
-                            ui.text(self.judge.combo().to_string())
+                            ui.text(displayed_combo.to_string())
                                 .pos(0., combo_top)
                                 .anchor(0.5, 0.)
                                 .color(c)
@@ -787,7 +1384,7 @@ impl GameScene {
                                 .draw_using(&PGR_FONT);
                         });
                 } else {
-                    let combo = self.judge.combo().to_string();
+                    let combo = displayed_combo.to_string();
                     let ct = ui.text(&combo).size(1.0).measure().center();
                     let combo_y = top + eps * 2. - (1. - p) * 0.4 + ct.y;
                     let btm = self.chart.with_element(ui, res, UIElement::ComboNumber, None, (0., combo_y), |ui, c| {
@@ -816,18 +1413,21 @@ impl GameScene {
             if res.config.offset_indicator {
                 draw_offset_indicator(ui, res, self.judge.recent_hits(), top + (-top) / 3.);
             }
-            // 血条模式：与暂停按钮同高、紧贴其右侧；长度由配置控制，高度是相对暂停按钮的倍率。
-            if res.config.hp_mode {
-                let h = pause_h * res.config.hp_height;
-                let w = res.config.hp_width;
-                let r = Rect::new(pause_center.x + pause_w * 1.5 + 0.04, pause_center.y - h / 2., w, h);
-                ui.fill_rect(r, Color::new(0., 0., 0., 0.35));
-                let (cr, cg, cb) = res.config.hp_color.rgb();
-                ui.fill_rect(Rect::new(r.x, r.y, r.w * self.judge.hp().clamp(0., 1.), r.h), Color::new(cr, cg, cb, 0.9));
+            if res.config.show_early_late {
+                timing_feedback::draw(ui, res, self.judge.recent_hits(), top);
+            }
+            if res.config.show_timing_offset {
+                timing_feedback::draw_offsets(ui, res, self.judge.recent_hits(), self.judge.mean_offset(), top);
             }
             // 谱面调试叠加层（判定线 / 音符的编号、线高、时间、横向判定范围）。
             if res.config.chart_debug_line || res.config.chart_debug_note {
                 debug_overlay(res, &self.chart, ui);
+            }
+            if res.config.practice_active && res.config.practice.ranges {
+                practice_ranges::draw(res, &self.chart, ui, &self.judge.notes);
+            }
+            if res.config.practice_active && res.config.practice.view.scale < 1. {
+                practice_ranges::visible_frame(res, ui);
             }
             // magic to make score visible, refer to phira/src/rate.rs#L219
             ui.text("").draw_using(&PGR_FONT);
@@ -857,11 +1457,14 @@ impl GameScene {
 
             let hw = 0.003;
             let height = eps * 1.0;
-            let dest = (2. * res.time / res.track_length).clamp(0., 2.) as f32;
+            let bar_top = top - (1. - p) * 0.4;
+            let progress = self.video_progress.unwrap_or_else(|| (res.time / res.track_length).clamp(0., 1.) as f32);
+            let dest = progress * 2.;
+            let head_x = (-1. + dest - hw).clamp(-1., 1. - hw * 2.);
             self.chart
-                .with_element(ui, res, UIElement::Bar, Some((-1., top + height / 2.)), (-1., top + height / 2.), |ui, color| {
-                    ui.fill_rect(Rect::new(-1., top, dest, height), semi_white(0.6));
-                    ui.fill_rect(Rect::new(-1. + dest - hw, top, hw * 2., height), WHITE);
+                .with_element(ui, res, UIElement::Bar, Some((-1., bar_top + height / 2.)), (-1., bar_top + height / 2.), |ui, color| {
+                    ui.fill_rect(Rect::new(-1., bar_top, dest, height), semi_white(0.6));
+                    ui.fill_rect(Rect::new(head_x, bar_top, hw * 2., height), WHITE);
                 });
         });
         Ok(())
@@ -872,62 +1475,37 @@ impl GameScene {
     }
 
     fn overlay_ui(&mut self, ui: &mut Ui, tm: &mut TimeManager) -> Result<()> {
-        // 失败时，遮罩与按钮在减速过渡结束后渐显；普通暂停保持原样。
-        let fade = if self.dead {
-            (((tm.real_time() - self.death_time) - DEATH_TIME) / DEATH_FADE).clamp(0., 1.) as f32
-        } else {
-            1.
-        };
+        let failed = self.failure.is_some();
+        let flash = self.has_flash_failure();
+        let fade = self.failure.as_ref().map_or(1., |failure| failure.controls_alpha(tm.real_time()));
         let c = semi_white(self.res.alpha * fade);
         let res = &mut self.res;
         if tm.paused() {
             let h = 1. / res.aspect_ratio;
             draw_rectangle(-1., -h, 2., h * 2., Color::new(0., 0., 0., 0.6 * fade));
             let o = if self.mode == GameMode::Exercise { -0.3 } else { 0. };
-            let s = 0.06;
-            let w = 0.05;
-            let no_retry = self.mode == GameMode::NoRetry;
-            draw_texture_ex(
-                *res.icon_back,
-                -s * 3. - w,
-                -s + o,
-                c,
-                DrawTextureParams {
-                    dest_size: Some(vec2(s * 2., s * 2.)),
-                    ..Default::default()
-                },
-            );
-            let r = Rect::new(0., o, 0., 0.).feather(s);
+            let buttons = practice::base::pause_buttons(o);
+            let no_retry = matches!(self.mode, GameMode::Course);
             let disabled_color = semi_white(res.alpha * 0.4 * fade);
-            ui.fill_rect(r, (*res.icon_retry, r.feather(0.02), ScaleType::Fit, if no_retry { disabled_color } else { c }));
-            draw_texture_ex(
-                *res.icon_resume,
-                s + w,
-                -s + o,
-                if self.dead { disabled_color } else { c },
-                DrawTextureParams {
-                    dest_size: Some(vec2(s * 2., s * 2.)),
-                    ..Default::default()
-                },
+            practice::base::draw_pause_buttons(
+                ui,
+                buttons,
+                [*res.icon_back, *res.icon_retry, *res.icon_resume],
+                [c, if no_retry { disabled_color } else { c }, if failed { disabled_color } else { c }],
+                !flash,
+                false,
             );
-            if res.config.interactive {
+            if res.config.interactive && (!flash || fade >= 1.) && !(self.mode == GameMode::Exercise && self.practice_panel.modal(tm.real_time() as f32)) {
                 let mut clicked = None;
-                for touch in Judge::get_touches() {
+                for touch in Judge::get_touches_in(res.camera.viewport.unwrap_or(res.last_vp)) {
                     if touch.phase != TouchPhase::Started {
                         continue;
                     }
-                    let p = touch.position;
-                    let p = Point::new(p.x, p.y);
-                    for i in -1..=1 {
-                        let ct = Point::new((s * 2. + w) * i as f32, o);
-                        let d = p - ct;
-                        if d.x.abs() <= s && d.y.abs() <= s {
-                            clicked = Some(i);
-                            break;
-                        }
+                    if let Some(index) = buttons.iter().position(|rect| rect.contains(touch.position)) {
+                        clicked = Some(index as i32 - 1);
                     }
                 }
-                if no_retry && clicked == Some(0) || self.dead && clicked == Some(1) {
+                if no_retry && clicked == Some(0) || failed && clicked == Some(1) {
                     clicked = None;
                 }
                 let mut pos = self.music.position();
@@ -936,14 +1514,7 @@ impl GameScene {
                 }
                 if clicked.is_some_and(|it| it != -1) && (tm.speed - res.config.speed as f64).abs() > 0.01 {
                     debug!("recreating music");
-                    self.music = res.audio.create_music(
-                        res.music.clone(),
-                        MusicParams {
-                            amplifier: res.config.volume_music as _,
-                            playback_rate: res.config.speed as _,
-                            ..Default::default()
-                        },
-                    )?;
+                    self.music = Self::new_music(res, &self.practice_schedule)?;
                     self.block_audio.reset();
                 }
                 match clicked {
@@ -955,9 +1526,18 @@ impl GameScene {
                     Some(0) => {
                         self.auto_retry_count = 0;
                         self.practice_loops = 0;
-                        reset!(self, res, tm);
+                        self.last_practice_accuracy = None;
                         if self.mode == GameMode::Exercise {
-                            self.judge.advance_to(&mut self.chart, self.exercise_range.start);
+                            self.practice_partial = false;
+                            res.config.speed = practice::round_speed(&res.config, self.practice_target_speed, 0);
+                            res.config.practice_multiplier = res.config.practice.multiplier(res.config.speed);
+                            res.windows = res.config.judge_windows();
+                            self.music.try_set_playback_rate(res.config.speed as f64);
+                        }
+                        reset!(self, *res, tm);
+                        if self.mode == GameMode::Exercise {
+                            let offset = (self.chart.offset + self.info_offset + res.config.offset) as f64;
+                            self.judge.advance_to(&mut self.chart, self.exercise_range.start - offset);
                         }
                         #[cfg(target_env = "ohos")]
                         miniquad::native::set_interceptor_state(true);
@@ -988,119 +1568,44 @@ impl GameScene {
                     _ => {}
                 }
             }
-            if self.mode == GameMode::Exercise {
-                let asp = self.touch_scale();
+            if self.mode == GameMode::Exercise && !flash {
+                let interactive = !self.practice_panel.modal(tm.real_time() as f32);
+                let parent = self.res.last_vp;
+                let fitted = self.res.camera.viewport.unwrap_or(parent);
                 for touch in ui.ensure_touches() {
-                    touch.position *= asp;
+                    touch.position = crate::viewport::map_position(touch.position, parent, fitted);
                 }
-                ui.scope(|ui| {
-                    ui.dx(0.3);
-                    ui.dy(-0.3);
-                    ui.slider(tl!("speed"), 0.5..2.0, 0.05, &mut self.res.config.speed, Some(0.5));
-                });
-                ui.dy(0.06);
-                let hw = 0.7;
-                let h = 0.06;
-                let eh = 0.12;
-                let rad = 0.03;
-                let sp = self.offset().min(0.) as f64;
-                ui.fill_rect(Rect::new(-hw, -h, hw * 2., h * 2.), GRAY);
-                let st = -hw + ((self.exercise_range.start - sp) / (self.res.track_length - sp)) as f32 * hw * 2.;
-                let en = -hw + ((self.exercise_range.end - sp) / (self.res.track_length - sp)) as f32 * hw * 2.;
-                let t = tm.now();
-                let cur = -hw + ((t - sp) / (self.res.track_length - sp)) as f32 * hw * 2.;
-                ui.fill_rect(Rect::new(st, -h, en - st, h * 2.), WHITE);
-                ui.fill_rect(Rect::new(st, -eh, 0., eh + h).feather(0.005), BLUE);
-                ui.fill_circle(st, -eh, rad, BLUE);
-                if self.exercise_press.is_none() {
-                    let r = ui.rect_to_global(Rect::new(st, -eh, 0., 0.).feather(rad));
-                    self.exercise_press = Judge::get_touches()
-                        .iter()
-                        .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
-                        .map(|it| (-1, it.id));
-                }
-                ui.fill_rect(Rect::new(en, -h, 0., eh + h).feather(0.005), RED);
-                ui.fill_circle(en, eh, rad, RED);
-                if self.exercise_press.is_none() {
-                    let r = ui.rect_to_global(Rect::new(en, eh, 0., 0.).feather(rad));
-                    self.exercise_press = Judge::get_touches()
-                        .iter()
-                        .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
-                        .map(|it| (1, it.id));
-                }
-                ui.fill_rect(Rect::new(cur, -h, 0., h * 2.).feather(0.005), GREEN);
-                ui.fill_circle(cur, 0., rad, GREEN);
-                if self.exercise_press.is_none() {
-                    let r = ui.rect_to_global(Rect::new(cur, 0., 0., 0.).feather(rad));
-                    self.exercise_press = Judge::get_touches()
-                        .iter()
-                        .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
-                        .map(|it| (0, it.id));
-                }
-                ui.text(fmt_time(t as f32)).pos(0., -0.23).anchor(0.5, 0.).size(0.8).draw();
-                if let Some((ctrl, id)) = &self.exercise_press {
-                    if let Some(touch) = Judge::get_touches().iter().rfind(|it| it.id == *id) {
-                        let x = touch.position.x;
-                        let p = (x + hw) as f64 / (hw * 2.) as f64 * (self.res.track_length - sp) + sp;
-                        let p = if self.res.track_length - sp <= 3. || *ctrl == 0 {
-                            p.clamp(sp, self.res.track_length)
-                        } else {
-                            p.clamp(
-                                if *ctrl == -1 { sp } else { self.exercise_range.start + 3. },
-                                if *ctrl == -1 {
-                                    self.exercise_range.end - 3.
-                                } else {
-                                    self.res.track_length
-                                },
-                            )
-                        };
-                        if *ctrl == 0 {
-                            tm.seek_to(p);
-                            self.music.seek_to(p)?;
-                            self.bad_notes.clear();
-                            self.judge.reset();
-                            self.chart.reset();
-                            self.res.judge_line_color = self.res.res_pack.info.color_perfect();
-                        } else {
-                            *(if *ctrl == -1 {
-                                &mut self.exercise_range.start
-                            } else {
-                                &mut self.exercise_range.end
-                            }) = p;
-                        }
-                        if matches!(touch.phase, TouchPhase::Cancelled | TouchPhase::Ended) {
-                            self.exercise_press = None;
-                        }
-                    }
-                }
-                ui.dy(0.2);
-                let r = ui.text(tl!("to")).size(0.8).anchor(0.5, 0.).draw();
-                let mut tx = ui
-                    .text(fmt_time(self.exercise_range.start as f32))
-                    .pos(r.x - 0.02, 0.)
-                    .anchor(1., 0.)
-                    .size(0.8)
-                    .color(BLACK);
-                let re = tx.measure();
-                self.exercise_btns.0.set(tx.ui, re);
-                tx.ui
-                    .fill_rect(re.feather(0.01), Color::new(1., 1., 1., if self.exercise_btns.0.touching() { 0.5 } else { 1. }));
-                tx.draw();
-
-                let mut tx = ui
-                    .text(fmt_time(self.exercise_range.end as f32))
-                    .pos(r.right() + 0.02, 0.)
-                    .size(0.8)
-                    .color(BLACK);
-                let re = tx.measure();
-                self.exercise_btns.1.set(tx.ui, re);
-                tx.ui
-                    .fill_rect(re.feather(0.01), Color::new(1., 1., 1., if self.exercise_btns.1.touching() { 0.5 } else { 1. }));
-                tx.draw();
+                let action = self.practice_base.render(
+                    ui,
+                    self.res.config.speed,
+                    self.exercise_range.start,
+                    self.exercise_range.end,
+                    tm.now(),
+                    self.offset().min(0.) as f64,
+                    self.res.track_length,
+                    interactive,
+                );
+                self.practice_panel.render(
+                    ui,
+                    tm.real_time() as f32,
+                    &self.res.config,
+                    self.practice_target_speed,
+                    self.practice_combo.unwrap_or((1, self.practice_notes.len())),
+                    self.practice_auto,
+                    &self.practice_bookmarks,
+                    &self.practice_statistics,
+                    *self.res.icon_back,
+                );
                 for touch in ui.ensure_touches() {
-                    touch.position /= asp;
+                    touch.position = crate::viewport::map_position(touch.position, fitted, parent);
+                }
+                if let Some(action) = action {
+                    self.practice_action(tm, action)?;
                 }
             }
+        }
+        if flash {
+            return Ok(());
         }
         if let Some(time) = self.pause_rewind {
             let dt = tm.now() - time;
@@ -1122,7 +1627,7 @@ impl GameScene {
                 a: touch_alpha,
                 ..Color::from_hex_rgb(self.res.config.touch_point_color)
             };
-            for touch in Judge::get_touches() {
+            for touch in Judge::get_touches_in(self.res.camera.viewport.unwrap_or(self.res.last_vp)) {
                 ui.fill_circle(touch.position.x, touch.position.y, touch_size, color);
             }
         }
@@ -1136,21 +1641,89 @@ impl GameScene {
         res.config.interactive && matches!(state, State::Playing)
     }
 
+    fn has_flash_failure(&self) -> bool {
+        self.failure.as_ref().is_some_and(failure::Failure::is_flash)
+    }
+
+    fn update_failure(&mut self, tm: &mut TimeManager) -> Result<()> {
+        let Some(failure) = &self.failure else { return Ok(()) };
+        let now = tm.real_time();
+        self.pending_music_rate = None;
+        if let Some(factor) = failure.slowdown_factor(now) {
+            let speed = self.res.config.speed as f64 * factor;
+            if (tm.speed - speed).abs() > 1e-6 {
+                let time = tm.now();
+                tm.speed = speed;
+                tm.seek_to(time);
+            }
+            self.music.try_set_playback_rate(speed.max(0.01));
+        } else if !tm.paused() {
+            self.music.pause()?;
+            tm.pause();
+            self.block_audio.suspend(&mut self.music);
+        } else if failure.controls_alpha(now) >= 1. && self.res.config.auto_retry as u32 > self.auto_retry_count {
+            let target = (tm.now() - self.res.config.retry_lead as f64).max(0.);
+            self.auto_retry_count += 1;
+            self.retry_from = (target > 0.).then_some(target);
+            let res = &mut self.res;
+            reset!(self, *res, tm);
+        }
+        Ok(())
+    }
+
     pub fn offset(&self) -> f32 {
         self.chart.offset + self.res.config.offset + self.info_offset
+    }
+
+    fn live_input_delay(&self) -> f64 {
+        if self.mode == GameMode::View || self.res.config.autoplay() {
+            0.
+        } else {
+            self.res.config.input_latency_chart_seconds()
+        }
+    }
+
+    fn ending_start_time(&self) -> f64 {
+        self.res.track_length + WAIT_TIME + self.live_input_delay()
+    }
+
+    /// Offline export owns its clock and never enters the interactive scene lifecycle.
+    pub fn set_video_frame(&mut self, time: f64, opacity: f32, delta: f32) {
+        self.state = State::Playing;
+        self.video_entrance = None;
+        self.video_progress = None;
+        self.res.time = time;
+        self.res.alpha = opacity.clamp(0., 1.);
+        self.set_replay_frame_delta(delta);
+    }
+
+    /// Offline entrance presentation does not advance music, judgement or scene state.
+    /// The real chart and its attached HUD reach their normal geometry at one.
+    pub fn set_video_entrance(&mut self, playfield: f32, hud: f32) {
+        self.video_entrance = Some((playfield.clamp(0., 1.), hud.clamp(0., 1.)));
+    }
+
+    /// Export HUD progress follows the visible music interval, independently
+    /// of chart offsets and judgement time.
+    pub fn set_video_progress(&mut self, progress: f32) {
+        self.video_progress = Some(progress.clamp(0., 1.));
+    }
+
+    /// Drop the displayed interpolation when the replay seeks.
+    pub fn reset_life_display(&mut self) {
+        self.life_bar.reset();
     }
 
     /// 回放 / 观战专用：按调用方已设置好的 `res.time` 刷新谱面动画、特效与判定线颜色。
     ///
     /// 不推进状态机、不处理输入判定（判定由回放器自行 `judge.commit`）。
-    /// 曲名/分数等 HUD 由 `render` 内的 `ui()` 正常绘制，此处只补状态机之外的那部分。
     pub fn tick_replay(&mut self) {
         let counts = self.judge.counts();
-        self.res.judge_line_color = if counts[2] + counts[3] == 0 && self.res.config.ap_fc_indicator {
-            if counts[1] == 0 {
-                self.res.res_pack.info.color_perfect()
-            } else {
-                self.res.res_pack.info.color_good()
+        self.res.judge_line_color = if self.res.config.ap_fc_indicator {
+            match crate::judge::combo_state(&counts) {
+                0 => self.res.res_pack.info.color_perfect(),
+                1 => self.res.res_pack.info.color_good(),
+                _ => WHITE,
             }
         } else {
             WHITE
@@ -1159,6 +1732,47 @@ impl GameScene {
         self.chart.update(&mut self.res);
         for e in &mut self.effects {
             e.update(&self.res);
+        }
+    }
+
+    /// Replay transport can freeze effects while paused or after a discontinuous seek.
+    pub fn set_replay_frame_delta(&mut self, delta: f32) {
+        self.replay_frame_delta = Some(delta.max(0.));
+    }
+
+    /// Recorded contacts use the same animated coverage and sticky blocking as
+    /// live input. Hiding the replay's finger markers must not disable this.
+    pub fn update_replay_block_touches(&mut self, touches: &[(u64, Vec2)]) {
+        self.judge.blocked_finger_ids.retain(|id| touches.iter().any(|p| p.0 == *id));
+        self.chart.blocked_touches.clear();
+        if !self.chart.has_block_areas() || touches.is_empty() {
+            return;
+        }
+        if touches.iter().any(|(id, _)| !self.judge.blocked_finger_ids.contains(id)) {
+            self.chart.prepare_rpe_input_time(self.res.time);
+            self.chart.update_block_input(&self.res, self.res.time);
+        }
+        for &(id, position) in touches {
+            let position = vec2(if self.res.config.flip_x() { -position.x } else { position.x }, position.y);
+            let Some(position) = self.chart.unproject_touch(position, self.res.time, self.res.aspect_ratio) else {
+                continue;
+            };
+            let point = Vector::new(position.x, -position.y);
+            if self.judge.blocked_finger_ids.contains(&id) || self.chart.touch_blocked(point, self.res.time, self.res.aspect_ratio) {
+                self.judge.blocked_finger_ids.insert(id);
+                self.chart.blocked_touches.push((id, point));
+            }
+        }
+    }
+
+    pub fn sync_replay_block_audio(&mut self, playing: bool) {
+        if playing {
+            self.block_audio.sync(
+                &mut self.music,
+                (!self.res.config.block_area_simple || !self.chart.next_block_areas.is_empty()) && !self.chart.blocked_touches.is_empty(),
+            );
+        } else {
+            self.block_audio.suspend(&mut self.music);
         }
     }
 
@@ -1186,74 +1800,216 @@ impl GameScene {
             None
         }
     }
+
+    fn implicit_msaa_eligible(chart: &Chart, res: &Resource) -> bool {
+        // Disabled blocks read only masks/noise; their scene snapshot is in the
+        // active overlay after final resolve. Glyph/Paint/video may observe or
+        // switch the target mid-chart; debug labels also upload glyphs. Paired
+        // outputs follow the final resolve and swap as verified input/output
+        // pairs, with an explicit-MSAA fallback if either allocation fails.
+        #[cfg(feature = "video")]
+        if !chart.extra.videos.is_empty() {
+            return false;
+        }
+        !res.config.chart_debug
+            && chart
+                .lines
+                .iter()
+                .all(|line| matches!(line.kind, JudgeLineKind::Normal | JudgeLineKind::Texture(..) | JudgeLineKind::TextureGif(..)))
+    }
 }
 
 impl Scene for GameScene {
     fn enter(&mut self, tm: &mut TimeManager, target: Option<RenderTarget>) -> Result<()> {
+        tracing::info!("game entry begins");
+        // A results overlay owns lifecycle callbacks while this scene is hidden.
+        // Recover its interrupted stream before enqueueing reset/new-player
+        // commands, which otherwise can wait forever for an audio callback.
+        self.res.audio.recover_if_needed()?;
         #[cfg(target_arch = "wasm32")]
         on_game_start();
         #[cfg(target_env = "ohos")]
         miniquad::native::set_interceptor_state(true);
-        self.music = Self::new_music(&mut self.res)?;
+        if self.practice_tools_return {
+            self.practice_tools_return = false;
+            self.practice_panel.suspend(tm.real_time() as f32);
+            self.res.camera.render_target = target;
+            self.res.invalidate_render_surface();
+            tm.speed = self.res.config.speed as f64;
+            tm.adjust_time = self.res.config.adjust_time;
+            tm.seek_to(self.practice_tools_position);
+            tm.pause();
+            self.music.pause()?;
+            self.music.seek_to(self.practice_tools_position.max(0.))?;
+            return Ok(());
+        }
+        // Loading already created the first renderer; recreate on re-entry.
+        if self.entered {
+            self.music = Self::new_music(&mut self.res, &self.practice_schedule)?;
+            self.res.invalidate_render_surface();
+        }
         self.res.camera.render_target = target;
         tm.speed = self.res.config.speed as _;
         tm.adjust_time = self.res.config.adjust_time;
         reset!(self, self.res, tm);
+        if self.mode == GameMode::PassRate {
+            tm.pause();
+        }
         set_camera(&self.res.camera);
         self.first_in = true;
+        self.entered = true;
+        self.rendered_first_frame = false;
+        self.paused_before_background = None;
+        tracing::info!("game entry complete");
         Ok(())
     }
 
-    fn pause(&mut self, tm: &mut TimeManager) -> Result<()> {
-        if !tm.paused() {
-            self.pause_rewind = None;
-            self.music.pause()?;
-            tm.pause();
-            self.chart.blocked_touches.clear();
-            self.block_audio.suspend(&mut self.music);
+    fn on_result(&mut self, tm: &mut TimeManager, result: Box<dyn Any>) -> Result<()> {
+        if let Some(offset) = result.downcast_ref::<RetryOffset>() {
+            self.res.config.offset = offset.0;
+            return Ok(());
         }
+        if let Ok(selection) = result.downcast::<practice::tools::Selection>() {
+            let start = (selection.start + self.offset() as f64).clamp(self.offset().min(0.) as f64, self.res.track_length - 0.05);
+            let end = (selection.end + self.offset() as f64).clamp(start + 0.05, self.res.track_length);
+            self.exercise_range = start..end;
+            self.practice_combo = None;
+            self.practice_range_changed(tm)?;
+            self.practice_tools_position = start;
+        }
+        Ok(())
+    }
+    fn pause(&mut self, tm: &mut TimeManager) -> Result<()> {
+        if let Some(editor) = &mut self.pass_rate_editor {
+            editor.suspend();
+        }
+        self.background_pause(tm)?;
         #[cfg(target_env = "ohos")]
         miniquad::native::set_interceptor_state(false);
         Ok(())
     }
 
     fn resume(&mut self, tm: &mut TimeManager) -> Result<()> {
-        self.last_update_time = tm.real_time();
-        self.fps_last_frame_time = tm.real_time();
-        if !matches!(self.state, State::Playing) {
-            tm.resume();
-        }
+        self.foreground_resume(tm);
         Ok(())
     }
 
     fn update(&mut self, tm: &mut TimeManager) -> Result<()> {
+        if let Some(editor) = &mut self.pass_rate_editor {
+            if editor.playing {
+                editor.seek_preview(self.music.position());
+                if editor.preview_ended() {
+                    editor.playing = false;
+                    self.music.pause()?;
+                }
+            }
+            self.res.time = (editor.time() - f64::from(self.chart.offset + self.info_offset)).max(0.);
+            self.res.alpha = 1.;
+            self.tick_replay();
+            return Ok(());
+        }
+        if self.has_flash_failure() {
+            return self.update_failure(tm);
+        }
+        if let Some(rate) = self.pending_music_rate {
+            if self.music.try_set_playback_rate(rate) {
+                self.pending_music_rate = None;
+            }
+        }
         self.offset_analysis
             .update(&self.chart, &self.res, self.info_offset, tm.real_time() as f32);
 
         self.res.audio.recover_if_needed()?;
+        if self.mode == GameMode::Exercise && !tm.paused() && matches!(self.state, State::Playing) && self.practice_tool_touches.len() < 100_000 {
+            let time = tm.now() - self.offset() as f64;
+            for touch in Judge::get_touches_in(self.res.camera.viewport.unwrap_or(self.res.last_vp)) {
+                let phase = match touch.phase {
+                    TouchPhase::Started => 0,
+                    TouchPhase::Moved | TouchPhase::Stationary => 1,
+                    TouchPhase::Ended => 2,
+                    TouchPhase::Cancelled => 3,
+                };
+                self.practice_tool_touches.push(practice::tools::TouchSample {
+                    time,
+                    id: touch.id,
+                    phase,
+                    x: touch.position.x,
+                    y: touch.position.y,
+                });
+            }
+        }
         if matches!(self.state, State::Playing) {
             tm.update(self.music.position());
         }
-        if self.mode == GameMode::Exercise && tm.now() > self.exercise_range.end && !tm.paused() {
+        if self.mode == GameMode::Exercise && tm.now() > self.exercise_range.end + self.live_input_delay() && !tm.paused() {
+            // Resolve the final frame before resetting. A frame that crosses
+            // the boundary must not drop its last Miss or Hold judgement.
+            let cutoff = self.exercise_range.end - self.offset() as f64 + 1e-6;
+            self.res.time = cutoff + self.live_input_delay();
+            self.chart.update(&mut self.res);
+            self.judge.update(&mut self.res, &mut self.chart, &mut self.bad_notes);
+            self.judge
+                .finish_practice_round(&mut self.chart, cutoff, self.res.config.hold_tail_judge);
+            self.last_practice_accuracy = Some(self.judge.real_time_accuracy());
+            let counts = self.judge.counts();
+            let played = counts.iter().sum::<u32>();
+            if !self.practice_partial && played != 0 {
+                let accuracy = self.judge.real_time_accuracy();
+                let result = self.judge.result(self.res.config.has_mod(Mods::NO_COMBO_SCORE));
+                let score = if self.res.config.has_mod(Mods::NO_COMBO_SCORE) {
+                    accuracy * 1_000_000.
+                } else {
+                    accuracy * 900_000. + result.max_combo as f64 / played as f64 * 100_000.
+                };
+                self.practice_statistics.push(Round {
+                    speed: self.res.config.speed,
+                    accuracy,
+                    counts,
+                    score: score.round() as u32,
+                });
+            }
+            self.practice_last_events = self.practice_events();
+            self.practice_last_touches = std::mem::take(&mut self.practice_tool_touches);
+            let partial = self.practice_partial;
+            self.practice_progress
+                .finish(&self.res.config.practice.adaptive, self.judge.real_time_accuracy(), counts, partial);
+            self.practice_partial = false;
+            // A partial round must not advance the speed ramp.
+            if !partial {
+                self.practice_loops += 1;
+            }
             let state = self.state.clone();
             reset!(self, self.res, tm);
             self.state = state;
             // 变速练习：每完成一圈提升一档速度并封顶在正常速度；谱面与音频同步变速。
-            if self.res.config.practice_ramp {
-                self.practice_loops += 1;
-                let cfg = &self.res.config;
-                let speed = (cfg.practice_speed_start + cfg.practice_speed_step * self.practice_loops as f32).clamp(0.1, cfg.speed.max(0.1));
+            if self.res.config.practice_ramp || self.res.config.practice.adaptive.enabled {
+                let speed = self.practice_speed();
+                self.res.config.speed = speed;
                 tm.speed = speed as f64;
                 self.music.try_set_playback_rate(speed as f64);
+                self.res.config.practice_multiplier = self.res.config.practice.multiplier(speed);
+                self.res.windows = self.res.config.judge_windows();
             }
+            let start = self.exercise_range.start - self.offset() as f64;
+            self.judge.advance_to(&mut self.chart, start);
             tm.seek_to(self.exercise_range.start);
-            tm.pause();
-            self.music.pause()?;
+            if self.practice_auto {
+                // reset! already resumes the clock; resuming twice panics.
+                self.music.seek_to(self.exercise_range.start.max(0.))?;
+                self.music.play()?;
+            } else {
+                tm.pause();
+                self.music.pause()?;
+            }
             #[cfg(target_env = "ohos")]
             miniquad::native::set_interceptor_state(false);
         }
         let offset = self.offset();
         let time = tm.now();
+        let mut course_finished = false;
+        // Capture the last Playing frame even when it transitions to Ending,
+        // but never record ending/UI touches or the clamped fade-out clock.
+        let capture_replay = !tm.paused() && self.pause_rewind.is_none() && matches!(self.state, State::BeforeMusic | State::Playing);
         let time = match self.state {
             State::Starting => {
                 if time >= Self::BEFORE_TIME {
@@ -1270,7 +2026,14 @@ impl Scene for GameScene {
                         start = target;
                     }
                     tm.seek_to(start);
+                    if self.mode == GameMode::Exercise {
+                        // Continuing from a retry lead is a partial round unless it
+                        // lands exactly on the segment start. A normal start must
+                        // clear a partial flag left by an earlier seek.
+                        self.practice_partial = retry.is_some() && start > self.exercise_range.start + 1e-6;
+                    }
                     if retry.is_some() {
+                        self.pass_rate.start_at(start);
                         // 断点续练：判定只能向前跳，这里正好是从头快进到目标时刻。
                         self.music.seek_to(start)?;
                         self.judge.advance_to(&mut self.chart, start);
@@ -1313,7 +2076,7 @@ impl Scene for GameScene {
                 time
             }
             State::Playing => {
-                if time > self.res.track_length + WAIT_TIME {
+                if time > self.ending_start_time() && self.failure.is_none() {
                     self.state = State::Ending;
                     #[cfg(target_env = "ohos")]
                     miniquad::native::set_interceptor_state(false);
@@ -1321,52 +2084,69 @@ impl Scene for GameScene {
                 time
             }
             State::Ending => {
-                let t = time - self.res.track_length - WAIT_TIME;
-                if t >= AFTER_TIME + 0.3 {
-                    // 成绩上传（仅 record 构建）：开启「上传成绩」且本局严格按官方默认的
-                    // 判定 / 玩法进行（`is_official_play`）时，才产生可上传的成绩数据。
-                    #[cfg(record)]
-                    let record_data = {
-                        let mut data = None;
-                        if let Some(upload_fn) = &self.upload_fn {
-                            if self.res.config.upload_record && self.res.config.is_official_play(self.res.config.mods) {
-                                if let Some(player) = &self.player {
-                                    if let Some(chart) = &self.res.info.id {
-                                        data = Some(encode_record(self, player.id, *chart));
-                                    }
-                                }
-                            }
-                        }
-                        data
-                    };
-                    #[cfg(not(record))]
-                    let record_data = None;
+                let t = time - self.ending_start_time();
+                course_finished = self.mode == GameMode::Course && t >= AFTER_TIME + 0.3;
+                if t >= AFTER_TIME + 0.3 && self.mode != GameMode::Course {
+                    self.pass_rate.finish();
                     let result = self.judge.result(self.res.config.has_mod(Mods::NO_COMBO_SCORE));
-                    let record = if self.res.config.mods.intersects(Mods::UNRATED) || self.res.config.speed < 1.0 - 1e-3 {
+                    // 续练可能跳过一部分音符，血条模式需要完整判完谱面才计成绩。
+                    let complete_life_run = !self.res.config.hp_mode || result.counts.iter().sum::<u32>() == result.num_of_notes;
+                    let record_data = if self.mode == GameMode::Normal
+                        && complete_life_run
+                        && self.upload_fn.is_some()
+                        && self.res.config.is_official_play(self.res.config.mods)
+                    {
+                        self.res.info.id.map(|chart| UploadScore {
+                            chart,
+                            perfect: (result.counts[0] + result.counts[4]) as i32,
+                            good: result.counts[1] as i32,
+                            bad: result.counts[2] as i32,
+                            miss: result.counts[3] as i32,
+                            max_combo: result.max_combo as i32,
+                            mods: self.res.config.mods.bits(),
+                            notes: result.num_of_notes as i32,
+                            speed: self.res.config.speed,
+                            std: result.std,
+                            score: result.score as i32,
+                            accuracy: result.accuracy as f32,
+                            full_combo: result.max_combo == result.num_of_notes,
+                            note_count: result.num_of_notes as i32,
+                        })
+                    } else {
+                        None
+                    };
+                    // Every finished play is eligible for the local history and
+                    // replay; only the PB/upload gate below is restricted.
+                    let history_record = SimpleRecord {
+                        score: result.score as _,
+                        accuracy: result.accuracy as _,
+                        full_combo: result.max_combo == result.num_of_notes,
+                        max_combo: result.max_combo,
+                        num_of_notes: result.num_of_notes,
+                        // Perfect+ 并入 Perfect，让历史记录保持官方那套 4 档。
+                        counts: [result.counts[0] + result.counts[4], result.counts[1], result.counts[2], result.counts[3]],
+                        grade_counts: Some(result.counts),
+                        grading: Some(result.grading),
+                        hist: result.hist.to_vec(),
+                        std: result.std,
+                    };
+                    let record = if !complete_life_run || self.res.config.mods.intersects(Mods::UNRATED) || self.res.config.speed < 1.0 - 1e-3 {
                         None
                     } else {
-                        Some(SimpleRecord {
-                            score: result.score as _,
-                            accuracy: result.accuracy as _,
-                            full_combo: result.max_combo == result.num_of_notes,
-                            max_combo: result.max_combo,
-                            num_of_notes: result.num_of_notes,
-                            // Perfect+ 并入 Perfect，让历史记录保持官方那套 4 档。
-                            counts: [result.counts[0] + result.counts[4], result.counts[1], result.counts[2], result.counts[3]],
-                            hist: result.hist.to_vec(),
-                            std: result.std,
-                        })
+                        Some(history_record.clone())
                     };
                     self.next_scene = match self.mode {
-                        GameMode::Normal | GameMode::NoRetry | GameMode::View => {
+                        GameMode::Normal | GameMode::View => {
                             let historic_best = self.player.as_ref().map_or(0, |it| it.historic_best);
+                            if let Some(f) = &self.save_fn {
+                                f(history_record.clone(), record.is_some())?;
+                            }
                             if let Some(new_rec) = &record {
-                                if let Some(f) = &self.save_fn {
-                                    f(new_rec.clone())?;
-                                }
                                 if let Some(best) = &mut self.best_record {
-                                    best.update(new_rec);
-                                } else {
+                                    if !new_rec.grading.is_some_and(|g| g.detailed) {
+                                        best.update(new_rec);
+                                    }
+                                } else if !new_rec.grading.is_some_and(|g| g.detailed) {
                                     self.best_record = record.clone();
                                 }
                                 if let Some(best) = &self.best_record {
@@ -1376,7 +2156,7 @@ impl Scene for GameScene {
                                 }
                             }
                             Some(NextScene::Overlay(Box::new(EndingScene::new(
-                                self.res.background.clone(),
+                                self.ending_background.clone(),
                                 self.res.illustration.clone(),
                                 self.res.player.clone(),
                                 self.res.icons.clone(),
@@ -1395,23 +2175,35 @@ impl Scene for GameScene {
                                 if self.res.config.show_avg_fps { self.get_avg_fps() } else { None },
                             )?)))
                         }
+                        GameMode::Course => unreachable!(),
                         GameMode::TweakOffset => Some(NextScene::PopWithResult(Box::new(None::<f32>))),
-                        GameMode::Exercise => None,
+                        GameMode::Exercise | GameMode::PassRate => None,
                     };
                 }
                 self.res.alpha = (1. - (t / AFTER_TIME).min(1.).powi(2)) as f32;
                 self.res.track_length
             }
         };
+        let music_time = time;
         let time = (time - offset as f64).max(0.);
         self.res.time = time;
         if !tm.paused() && self.pause_rewind.is_none() && self.mode != GameMode::View {
-            self.gl.quad_gl.viewport(self.res.camera.viewport);
+            let from = self.judge.judgements.borrow().len();
             self.judge.update(&mut self.res, &mut self.chart, &mut self.bad_notes);
-            self.gl.quad_gl.viewport(None);
+            if self.pass_rate.recording() && self.failure.is_none() && matches!(self.state, State::BeforeMusic | State::Playing | State::Ending) {
+                self.pass_rate.advance(music_time.min(self.res.track_length));
+                let authored_offset = f64::from(self.chart.offset + self.info_offset);
+                for &(_, line, note, judgement, _, head) in self.judge.judgements.borrow().iter().skip(from) {
+                    if let Some(grade) = judgement.ok().or(head) {
+                        let note_time = self.chart.lines[line as usize].notes[note as usize].time;
+                        self.pass_rate.mark(note_time + authored_offset, grade);
+                    }
+                }
+            }
         } else {
-            // A paused/view scene must not retain the previous frame's finger
-            // IDs, hover, or a music filter after resuming.
+            self.judge.observe_paused_input();
+            // Pause hides hover and suspends the filter, while release events
+            // still clear the finger's blocked state.
             self.chart.blocked_touches.clear();
         }
         if tm.paused() || self.pause_rewind.is_some() {
@@ -1419,69 +2211,72 @@ impl Scene for GameScene {
         } else {
             self.block_audio.sync(
                 &mut self.music,
-                !self.res.config.block_area_simple && matches!(self.state, State::Playing) && !self.chart.blocked_touches.is_empty(),
+                (!self.res.config.block_area_simple || !self.chart.next_block_areas.is_empty())
+                    && matches!(self.state, State::Playing)
+                    && !self.chart.blocked_touches.is_empty(),
             );
         }
+        self.judge.set_recording_active(capture_replay);
+        // The suspended hook may close already-recorded fingers released in
+        // a pause, but cannot add menu touches or clamped ending frames.
         if let Some(update) = &mut self.update_fn {
             update(self.res.time, &mut self.res, &mut self.judge);
         }
         let counts = self.judge.counts();
-        self.res.judge_line_color = if counts[2] + counts[3] == 0 && self.res.config.ap_fc_indicator {
-            if counts[1] == 0 {
-                self.res.res_pack.info.color_perfect()
-            } else {
-                self.res.res_pack.info.color_good()
+        self.res.judge_line_color = if self.res.config.ap_fc_indicator {
+            match crate::judge::combo_state(&counts) {
+                0 => self.res.res_pack.info.color_perfect(),
+                1 => self.res.res_pack.info.color_good(),
+                _ => WHITE,
             }
         } else {
             WHITE
         };
-        if !self.dead
-            && matches!(self.state, State::Playing)
-            && !self.res.config.mods.contains(Mods::NO_FAIL)
-            && (self.res.config.mods.contains(Mods::INSTANT_DEATH_AP) && counts[1] + counts[2] + counts[3] > 0
-                || self.res.config.mods.contains(Mods::INSTANT_DEATH_FC) && counts[2] + counts[3] > 0
-                || self.res.config.hp_mode && self.judge.hp() <= 0.)
-        {
-            // 这里不立刻冻结：交给下面的死亡过渡，让谱面减速后再停下。
-            self.dead = true;
-            self.death_time = tm.real_time();
+        let empty_life = self.res.config.hp_mode && self.judge.hp() <= 0.;
+        // The final update can still judge a note. Carry the resulting LIFE
+        // forward only if the chart actually survived that update.
+        if course_finished && !empty_life {
+            self.next_scene = Some(NextScene::PopWithResult(Box::new(crate::course::StageResult {
+                play: self.judge.result(true),
+                life: self.judge.course_life(),
+            })));
+        }
+        let failed = match self.state {
+            State::Playing => {
+                empty_life
+                    || self.res.config.mods.contains(Mods::INSTANT_DEATH_AP)
+                        && counts[1] + counts[2] + counts[3] + counts[5] + counts[6] + counts[7] > 0
+                    || self.res.config.mods.contains(Mods::INSTANT_DEATH_FC) && counts[2] + counts[3] > 0
+            }
+            // Judgements may still be applied in the first frames of the ending.
+            State::Ending => empty_life,
+            _ => false,
+        };
+        if failed && self.failure.is_none() && !self.res.config.mods.contains(Mods::NO_FAIL) {
+            self.pass_rate.finish();
+            use crate::config::HealthFailureEffect;
+            let effect = if empty_life { self.res.config.hp_failure_effect } else { HealthFailureEffect::Slowdown };
+            self.state = State::Playing;
+            self.res.alpha = 1.;
+            self.failure = Some(failure::Failure::new(effect, tm.real_time()));
             #[cfg(target_env = "ohos")]
             miniquad::native::set_interceptor_state(false);
+            if self.has_flash_failure() {
+                self.pause_rewind = None;
+                self.practice_panel.hide();
+                self.practice_base.cancel();
+                return self.update_failure(tm);
+            }
             show_message(tl!("game-over")).error();
         }
-        if self.dead {
-            // 死亡过渡：谱面与音乐同步减速；结束后冻结，失败 UI 由 overlay_ui 渐显。
-            let p = ((tm.real_time() - self.death_time) / DEATH_TIME).clamp(0., 1.);
-            if p < 1. {
-                let factor = (1. - p).powi(2);
-                let speed = self.res.config.speed as f64 * factor;
-                if (tm.speed - speed).abs() > 1e-6 {
-                    // TimeManager 的时间是「真实流逝时间 × speed」，所以改速度必须重锚
-                    // start_time，否则整条时间轴会被重新缩放，表现为跳回开头。
-                    let now = tm.now();
-                    tm.speed = speed;
-                    tm.seek_to(now);
-                }
-                self.music.try_set_playback_rate(speed.max(0.01));
-            } else if !tm.paused() {
-                self.music.pause()?;
-                tm.pause();
-            } else if self.res.config.auto_retry as u32 > self.auto_retry_count && tm.real_time() - self.death_time >= DEATH_TIME + DEATH_FADE {
-                // 自动重试：沿用与手动重试完全相同的一条路径（reset! 会重置判定、时间与音乐）。
-                // 续练的起始时刻交给 Starting -> BeforeMusic 的转场统一处理——那里才是真正设定
-                // 起始时间的地方，在这里改会被随后的 tm.reset() 覆盖。
-                let target = (tm.now() - self.res.config.retry_lead as f64).max(0.);
-                self.auto_retry_count += 1;
-                self.retry_from = (target > 0.).then_some(target);
-                let res = &mut self.res;
-                reset!(self, res, tm);
-            }
-        }
+        self.update_failure(tm)?;
         self.res.judge_line_color.a *= self.res.alpha;
         self.chart.update(&mut self.res);
         let res = &mut self.res;
-        if res.config.interactive && is_key_pressed(KeyCode::Space) {
-            if tm.paused() {
+        if res.config.interactive && res.config.hotkeys.pressed(crate::hotkeys::Action::Pause) {
+            // Resuming while dead would restart a clock frozen by the death fade
+            // at its final ~0 rate; the death overlay's retry is the only exit.
+            if tm.paused() && self.failure.is_none() {
                 if matches!(self.state, State::Playing) {
                     self.music.play()?;
                     tm.resume();
@@ -1494,19 +2289,25 @@ impl Scene for GameScene {
             }
         }
         if Self::interactive(res, &self.state) {
-            if is_key_pressed(KeyCode::Left) && res.config.use_keyboard {
+            if res.config.hotkeys.pressed(crate::hotkeys::Action::Backward) && res.config.use_keyboard {
                 res.time -= 1.;
                 let dst = (self.music.position() - 1.).max(0.);
                 self.music.seek_to(dst)?;
                 tm.seek_to(dst);
+                if self.mode == GameMode::Exercise {
+                    self.practice_partial = true;
+                }
             }
-            if is_key_pressed(KeyCode::Right) && res.config.use_keyboard {
+            if res.config.hotkeys.pressed(crate::hotkeys::Action::Forward) && res.config.use_keyboard {
                 res.time += 5.;
                 let dst = (self.music.position() + 5.).min(res.track_length);
                 self.music.seek_to(dst)?;
                 tm.seek_to(dst);
+                if self.mode == GameMode::Exercise {
+                    self.practice_partial = true;
+                }
             }
-            if is_key_pressed(KeyCode::Q) {
+            if res.config.hotkeys.pressed(crate::hotkeys::Action::Exit) {
                 self.should_exit = true;
             }
         }
@@ -1515,13 +2316,56 @@ impl Scene for GameScene {
         }
         if let Some((id, text)) = take_input() {
             let offset = self.offset().min(0.);
+            let (id, text) = if id == "exercise_combo_start" || id == "exercise_combo_end" {
+                let (mut first, mut last) = self.practice_combo.unwrap_or((1, self.practice_notes.len()));
+                if let Ok(value) = text.trim().parse::<usize>() {
+                    if id.ends_with("start") {
+                        first = value;
+                    } else {
+                        last = value;
+                    }
+                } else {
+                    show_message(tl!("ex-invalid-format")).error();
+                    return Ok(());
+                }
+                ("exercise_combo".to_owned(), format!("{first}-{last}"))
+            } else {
+                (id, text)
+            };
+            if self.mode == GameMode::Exercise && id.starts_with("practice_") {
+                self.practice_input(tm, &id, &text)?;
+                return Ok(());
+            }
             match id.as_str() {
+                "exercise_combo" => {
+                    let parts = text
+                        .split(|c: char| c == '-' || c == ',' || c.is_whitespace())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse::<usize>())
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .unwrap_or_default();
+                    let range = if parts.len() == 2 {
+                        crate::practice::combo_range(&self.practice_notes, parts[0], parts[1], self.offset() as f64, self.res.track_length)
+                    } else {
+                        None
+                    };
+                    if let Some(range) = range {
+                        self.exercise_range = range;
+                        self.practice_combo = Some((parts[0], parts[1]));
+                        self.practice_range_changed(tm)?;
+                        show_message(tl!("ex-combo-applied")).ok();
+                    } else {
+                        show_message(format!("COMBO: 1–{}", self.practice_notes.len())).error();
+                    }
+                }
                 "exercise_start" => {
                     if let Some(t) = parse_time(&text) {
-                        if !(offset as f64..self.res.track_length.min(self.exercise_range.end - 3.).max(offset as f64)).contains(&t) {
+                        if !(offset as f64..=self.res.track_length.min(self.exercise_range.end - 0.05).max(offset as f64)).contains(&t) {
                             show_message(tl!("ex-time-out-of-range")).error();
                         } else {
                             self.exercise_range.start = t;
+                            self.practice_combo = None;
+                            self.practice_range_changed(tm)?;
                             show_message(tl!("ex-time-set")).ok();
                         }
                     } else {
@@ -1530,10 +2374,12 @@ impl Scene for GameScene {
                 }
                 "exercise_end" => {
                     if let Some(t) = parse_time(&text) {
-                        if !((self.exercise_range.start + 3.).max(offset as f64).min(self.res.track_length)..self.res.track_length).contains(&t) {
+                        if !((self.exercise_range.start + 0.05).max(offset as f64).min(self.res.track_length)..=self.res.track_length).contains(&t) {
                             show_message(tl!("ex-time-out-of-range")).error();
                         } else {
                             self.exercise_range.end = t;
+                            self.practice_combo = None;
+                            self.practice_end_changed(tm)?;
                             show_message(tl!("ex-time-set")).ok();
                         }
                     } else {
@@ -1547,27 +2393,82 @@ impl Scene for GameScene {
     }
 
     fn touch(&mut self, tm: &mut TimeManager, touch: &Touch) -> Result<bool> {
+        if let Some(editor) = &mut self.pass_rate_editor {
+            let was_playing = editor.playing;
+            match editor.touch(touch, tm) {
+                pass_rate::Action::None => {}
+                pass_rate::Action::Exit => {
+                    self.should_exit = true;
+                    editor.playing = false;
+                }
+                pass_rate::Action::Save => match editor.save(&mut self.pass_rate, &self.res.config) {
+                    Ok(()) => {
+                        self.should_exit = true;
+                        editor.playing = false;
+                    }
+                    Err(err) => crate::scene::show_error(err),
+                },
+                pass_rate::Action::Restart => {
+                    editor.seek_preview(0.);
+                    if editor.playing {
+                        self.music.seek_to(editor.time())?;
+                    }
+                }
+                pass_rate::Action::Preview => {
+                    editor.playing = !editor.playing;
+                    if editor.playing {
+                        if editor.preview_ended() {
+                            editor.seek_preview(0.);
+                        }
+                        self.res.audio.recover_if_needed()?;
+                        self.music.seek_to(editor.time())?;
+                        self.music.play()?;
+                    }
+                }
+            }
+            if was_playing && !editor.playing {
+                self.music.pause()?;
+            }
+            return Ok(true);
+        }
+        if self.has_flash_failure() {
+            return Ok(false);
+        }
         if self.mode == GameMode::TweakOffset {
             self.offset_analysis.touch(touch, tm.real_time() as f32);
         }
         if self.mode == GameMode::Exercise && tm.paused() {
             let touch = Touch {
-                position: touch.position * self.touch_scale(),
+                position: self.ui_to_playfield(touch.position),
                 ..touch.clone()
             };
-            if self.exercise_btns.0.touch(&touch) {
-                request_input("exercise_start", InputBox::new().default_text(fmt_time(self.exercise_range.start as f32)));
+            let (consumed, action) = self.practice_panel.touch(&touch, tm.real_time() as f32);
+            if consumed {
+                self.practice_base.cancel();
+            }
+            if let Some(action) = action.or_else(|| if consumed { None } else { self.practice_base.touch(&touch) }) {
+                self.practice_action(tm, action)?;
                 return Ok(true);
             }
-            if self.exercise_btns.1.touch(&touch) {
-                request_input("exercise_end", InputBox::new().default_text(fmt_time(self.exercise_range.end as f32)));
-                return Ok(true);
-            }
+            // Unhandled touches must reach render-time controls (the original
+            // speed slider and +/- buttons) through Main's Ui.
+            return Ok(consumed);
         }
         Ok(false)
     }
 
     fn render(&mut self, tm: &mut TimeManager, ui: &mut Ui) -> Result<()> {
+        if self.draw_failure_screen(tm, ui)? {
+            return Ok(());
+        }
+        if self.mode == GameMode::Exercise {
+            let eligible = Self::implicit_msaa_eligible(&self.chart, &self.res);
+            self.res
+                .refresh_chart_render_policy(crate::core::render_lifetime::Policy::continuous(eligible, self.res.config.sample_count));
+        }
+        if !self.rendered_first_frame {
+            tracing::info!("game first frame begins");
+        }
         if self.res.config.show_avg_fps {
             let current_time = tm.real_time();
             if matches!(self.state, State::Playing) && !tm.paused() {
@@ -1578,62 +2479,160 @@ impl Scene for GameScene {
             self.fps_last_frame_time = current_time;
         }
 
+        // Scene-manager touches are expressed in the outer UI viewport.
+        // Materialize them before switching to the chart's fitted viewport.
+        if self.mode == GameMode::Exercise {
+            set_camera(&ui.camera());
+            ui.ensure_touches();
+        }
         let res = &mut self.res;
         let asp = ui.viewport.2 as f32 / ui.viewport.3 as f32;
-        if res.update_size(ui.viewport) || self.mode == GameMode::View {
-            set_camera(&res.camera);
-        }
+        res.update_size(ui.viewport);
+        // The app draws its plugin overlay with a screen-space camera after
+        // every frame. Never inherit that projection when fitting the chart.
+        set_camera(&res.camera);
 
         let msaa = res.config.sample_count > 1;
+        // No active effect: skip the offscreen chart target and the final blit.
+        let idle_bypass = res.config.effect_render_optimized
+            && !msaa
+            && !res.config.practice_active
+            && res.camera.render_target.is_none()
+            && !self.chart.has_block_areas()
+            && !self.chart.extra.effects.iter().chain(&self.effects).any(|e| e.active());
+        if msaa {
+            if let Some(target) = &mut res.chart_target {
+                target.prepare_chart();
+            }
+        }
 
-        let chart_onto = res
-            .chart_target
-            .as_ref()
-            .map(|it| if msaa { it.input() } else { it.output() })
-            .or(res.camera.render_target);
+        let chart_onto = if idle_bypass {
+            res.camera.render_target
+        } else {
+            res.chart_target.as_ref().map(|it| if msaa { it.input() } else { it.output() }).or(res.camera.render_target)
+        };
+
+        unsafe {
+            self.gl
+                .quad_gl
+                .retain_render_pass_on_flush(if msaa && res.chart_target.as_ref().is_some_and(|target| target.retains_pass()) {
+                    res.chart_target.as_ref().map(|target| target.input().render_pass)
+                } else {
+                    None
+                });
+        }
         push_camera_state();
         set_camera(&Camera2D {
             zoom: vec2(1., -asp),
-            viewport: if res.chart_target.is_some() { None } else { Some(ui.viewport) },
+            viewport: if res.chart_target.is_some() && !idle_bypass { None } else { Some(ui.viewport) },
             render_target: chart_onto,
             ..Default::default()
         });
         clear_background(BLACK);
-        draw_background(*res.background);
+        if self.chart.camera_follows_chart() {
+            ui.with_gl(self.chart.camera_model(res.time, res.aspect_ratio, true), |_| draw_background(*res.background));
+        } else {
+            draw_background(*res.background);
+        }
         pop_camera_state();
 
-        let chart_target_vp = if res.chart_target.is_some() {
+        let chart_target_vp = if res.chart_target.is_some() && !idle_bypass {
             let vp = res.camera.viewport.unwrap();
             Some((vp.0 - ui.viewport.0, vp.1 - ui.viewport.1, vp.2, vp.3))
         } else {
             res.camera.viewport
         };
-        self.gl.quad_gl.render_pass(chart_onto.map(|it| it.render_pass));
-        self.gl.quad_gl.viewport(chart_target_vp);
+        set_camera(&Camera2D {
+            zoom: res.camera.zoom,
+            viewport: chart_target_vp,
+            render_target: chart_onto,
+            ..Default::default()
+        });
 
         let h = 1. / res.aspect_ratio;
         draw_rectangle(-1., -h, 2., h * 2., Color::new(0., 0., 0., res.alpha * res.info.background_dim));
 
-        self.chart.render(ui, res);
+        let mut practice_camera = if res.config.practice_active {
+            Some(Camera2D {
+                target: vec2(res.config.practice.view.x, res.config.practice.view.y),
+                zoom: vec2(res.config.practice.view.scale, -res.aspect_ratio * res.config.practice.view.scale),
+                viewport: chart_target_vp,
+                render_target: chart_onto,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        if let Some(camera) = &practice_camera {
+            set_camera(camera);
+        }
+        if let Some((width, _)) = self.video_entrance.filter(|(width, _)| *width < 1.) {
+            ui.scissor(Rect::new(-width, -h, width * 2., h * 2.), |ui| self.chart.render(ui, res));
+        } else {
+            self.chart.render(ui, res);
+        }
 
-        self.gl.quad_gl.render_pass(
-            res.chart_target
-                .as_ref()
-                .map(|it| it.output().render_pass)
-                .or_else(|| res.camera.render_pass()),
-        );
+        self.gl.quad_gl.render_pass(if idle_bypass {
+            res.camera.render_pass()
+        } else {
+            res.chart_target.as_ref().map(|it| it.output().render_pass).or_else(|| res.camera.render_pass())
+        });
 
+        unsafe {
+            self.gl.quad_gl.retain_render_pass_on_flush(None);
+        }
+
+        let mut particle_projection = self.chart.camera_screen_matrix(res.time, res.aspect_ratio);
+        if res.config.flip_x() {
+            let flip = Matrix::new_nonuniform_scaling(&Vector::new(-1., 1.));
+            particle_projection = flip * particle_projection * flip;
+        }
+        self.gl.quad_gl.push_model_matrix(if res.projected_chart {
+            crate::core::rpen_scene::clip_model(&particle_projection)
+        } else {
+            Mat4::IDENTITY
+        });
         self.bad_notes.retain(|dummy| dummy.render(res));
         let t = tm.real_time();
-        let dt = (t - std::mem::replace(&mut self.last_update_time, t)) as f32;
+        let real_dt = (t - std::mem::replace(&mut self.last_update_time, t)) as f32;
+        let dt = self.replay_frame_delta.take().unwrap_or(real_dt);
         if res.config.particle {
             res.emitter.draw(dt);
         }
-        self.ui(ui, tm)?;
-        self.overlay_ui(ui, tm)?;
-        // Official ActiveBlock runs at CameraEvent.AfterForwardAlpha, after
-        // notes and HUD. It captures the complete underlay before compositing.
-        self.chart.render_block_overlay(&mut self.res);
+        self.gl.flush();
+        self.gl.quad_gl.pop_model_matrix();
+        // Keep HUD/pause controls in the same framebuffer as the chart. A
+        // camera reset to res.camera would draw them directly to the screen,
+        // where the later FXAA/custom-effect composite would overwrite them.
+        let hud_camera = Camera2D {
+            zoom: res.camera.zoom,
+            viewport: chart_target_vp,
+            render_target: if idle_bypass { res.camera.render_target } else { res.chart_target.as_ref().map(|target| target.output()).or(res.camera.render_target) },
+            ..Default::default()
+        };
+        if let Some(camera) = &mut practice_camera {
+            camera.render_target = hud_camera.render_target;
+            set_camera(camera);
+        }
+        // Every gameplay HUD element belongs to the scene sampled by noise.
+        set_camera(&hud_camera);
+        // The practice covers belong to the screen, not the chart camera; draw
+        // them after switching so they stay pinned while zooming/panning.
+        crate::core::hide_cover::draw(res);
+        if res.config.hp_mode && (!self.hide_ui || self.video_life_bar) {
+            let old_top = std::mem::replace(&mut ui.top, 1. / res.aspect_ratio);
+            let opacity = res.alpha * self.video_entrance.map_or(1., |(_, hud)| hud);
+            self.life_bar.draw(ui, &res.config, self.judge.hp(), res.time, opacity);
+            ui.top = old_top;
+        }
+        if !self.hide_ui || self.video_indicators.is_some() {
+            if self.chart.camera_follows_chart() {
+                let matrix = self.chart.camera_model(self.res.time, self.res.aspect_ratio, true);
+                ui.with_gl(matrix, |ui| self.draw_video_hud(tm, ui))?;
+            } else {
+                self.draw_video_hud(tm, ui)?;
+            }
+        }
 
         if self.mode == GameMode::TweakOffset {
             push_camera_state();
@@ -1647,6 +2646,11 @@ impl Scene for GameScene {
             pop_camera_state();
         }
 
+        if let Some(camera) = &practice_camera {
+            set_camera(camera);
+        }
+        self.chart.render_block_overlay(&mut self.res);
+
         if !self.res.no_effect && !self.effects.is_empty() {
             push_camera_state();
             set_camera(&Camera2D {
@@ -1658,10 +2662,16 @@ impl Scene for GameScene {
             }
             pop_camera_state();
         }
-        if msaa || !self.res.no_effect {
+        if (msaa || !self.res.no_effect) && !idle_bypass {
             // render the texture onto screen
             if let Some(target) = &self.res.chart_target {
                 self.gl.flush();
+                // Submit the last effect output before sampling it (Mali-G52).
+                unsafe { miniquad::gl::glFlush() };
+
+                unsafe {
+                    self.gl.quad_gl.retain_render_pass_on_flush(None);
+                }
                 push_camera_state();
                 self.gl.quad_gl.viewport(None);
                 set_camera(&Camera2D {
@@ -1681,13 +2691,48 @@ impl Scene for GameScene {
                     },
                 );
                 pop_camera_state();
+                // Submit the final composite before present (Mali-G52).
+                unsafe { miniquad::gl::glFlush() };
             }
+        }
+
+        // Draw pause/practice/interaction controls only after the complete
+        // chart composite so noise and shaders cannot capture or obscure them.
+        if !self.hide_ui && self.mode != GameMode::PassRate {
+            self.draw_controls(tm, ui)?;
+        }
+        if !self.rendered_first_frame {
+            self.rendered_first_frame = true;
+            tracing::info!("game first frame complete");
+        }
+        // Leave the parent UI coordinate system active for scene input and
+        // overlays, including when postprocessing is disabled.
+        set_camera(&Camera2D {
+            render_target: self.res.camera.render_target,
+            ..ui.camera()
+        });
+        if let Some(editor) = &mut self.pass_rate_editor {
+            editor.render(
+                ui,
+                tm.real_time() as f32,
+                self.pass_rate.data.as_ref(),
+                [*self.res.icon_back, *self.res.icon_retry, *self.res.icon_resume],
+            );
+        }
+        if self.mode == GameMode::Course {
+            // Fade the entire screen, not just notes/HUD, before the parent loads the next song.
+            ui.fill_rect(ui.screen_rect(), crate::ext::semi_black(1. - self.res.alpha));
         }
         Ok(())
     }
 
+    fn suppresses_overlays(&self) -> bool {
+        self.has_flash_failure()
+    }
+
     fn next_scene(&mut self, tm: &mut TimeManager) -> NextScene {
         if self.should_exit {
+            self.pass_rate.finish();
             if tm.paused() {
                 tm.resume();
             }
@@ -1703,10 +2748,13 @@ impl Scene for GameScene {
                     }
                 }
                 // not sure if they need result. just keep it
-                GameMode::Exercise | GameMode::NoRetry | GameMode::View => NextScene::Pop,
+                GameMode::Exercise | GameMode::PassRate | GameMode::View | GameMode::Course => NextScene::Pop,
                 GameMode::TweakOffset => NextScene::PopWithResult(Box::new(None::<f32>)),
             }
         } else if let Some(next_scene) = self.next_scene.take() {
+            if self.practice_tools_return {
+                return next_scene;
+            }
             if !matches!(next_scene, NextScene::None) && tm.paused() {
                 tm.resume();
             }

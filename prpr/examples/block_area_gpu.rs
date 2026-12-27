@@ -1,13 +1,18 @@
 //! Render the production block shader in a hidden native GL context.
 //! Run from the workspace: cargo run -p prpr --example block_area_gpu
 use macroquad::prelude::*;
-use prpr::core::{BlockArea, BlockPhase, MSRenderTarget, Matrix, Vector};
+use prpr::core::{Anim, AnimFloat, BlockArea, BlockPhase, BlockTransform, MSRenderTarget, Matrix, Vector};
+#[path = "../src/core/rpe_block.rs"]
+mod rpe_block;
 
 // Supply just the production renderer's model stack and optional chart target.
 // No audio or resource pack; render targets below exercise the existing MSAA path.
 struct Resource {
+    time: f64,
+    config: prpr::config::Config,
     camera: Camera2D,
     chart_target: Option<MSRenderTarget>,
+    snapshot_blit_sources: Vec<(miniquad::RenderPass, bool)>,
 }
 impl Resource {
     fn apply_model_of(&mut self, mat: &Matrix, f: impl FnOnce(&mut Self)) {
@@ -27,9 +32,10 @@ mod reference_touch;
 fn conf() -> Conf {
     Conf {
         window_title: "Block area GPU regression".into(),
-        window_width: 960,
-        window_height: 540,
+        window_width: std::env::var("BLOCK_GPU_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(960),
+        window_height: std::env::var("BLOCK_GPU_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(540),
         headless: true,
+        sample_count: std::env::var("BLOCK_GPU_SAMPLES").ok().and_then(|s| s.parse().ok()).unwrap_or(4),
         ..Default::default()
     }
 }
@@ -38,19 +44,31 @@ fn conf() -> Conf {
 async fn main() {
     let aspect = 16. / 9.;
     let mut res = Resource {
+        time: 0.,
+        config: Default::default(),
         camera: Camera2D {
             zoom: vec2(1., aspect),
             ..Default::default()
         },
         chart_target: None,
+        snapshot_blit_sources: Vec::new(),
     };
     next_frame().await;
     set_camera(&res.camera);
     std::fs::create_dir_all("target/block-area-gpu").unwrap();
     clear_background(Color::new(0.1, 0.1, 0.1, 1.));
-    block_shader::prepare_block_effects();
+    assert!(block_shader::prepare_block_effects(), "full shader must compile; simple fallback cannot pass this regression");
     assert!(screen_pixels().bytes.chunks_exact(4).all(|p| p == [25, 25, 25, 255]), "shader warmup must leave the loading frame intact");
 
+    if std::env::var_os("BLOCK_GPU_NEXT").is_some() {
+        next_native_material_probe(&mut res);
+        return;
+    }
+
+    if std::env::var_os("BLOCK_GPU_MATRIX").is_some() {
+        viewport_matrix_probe(&mut res);
+        return;
+    }
     let active = [zone(0., 0., 0.5, 0.25, false, true)];
     let pixels = render(&mut res, aspect, &active, "active-default", 1., false);
     assert!(pixel(&pixels, 580, 270)[0] > pixel(&pixels, 580, 270)[1] + 10, "active fill must be visible");
@@ -62,8 +80,31 @@ async fn main() {
     assert_ne!(pixels.bytes, later.bytes, "displacement/sparks must animate");
     native_reference(&active, &later, 9., &[]);
 
+    // Production shader, including per-area color textures and coverage parity.
+    let mut green_zone = active[0].clone();
+    green_zone.color = [84. / 255., 1., 84. / 255.];
+    let green = render(&mut res, aspect, &[green_zone.clone()], "active-green", 1., false);
+    let green_pixel = pixel(&green, 580, 270);
+    assert!(green_pixel[1] > green_pixel[0] + 10, "green event must recolor active fill");
+    assert_eq!(pixel(&green, 50, 50), [25, 25, 25, 255], "tint must not leak outside coverage");
+    green_zone.active = false;
+    let green_preview = render(&mut res, aspect, &[green_zone], "disabled-green", 1., false);
+    assert!(pixel(&green_preview, 580, 270)[1] > pixel(&green_preview, 580, 270)[0], "preview must retain event color");
+    let mut pair = [zone(-0.5, 0., 0.3, 0.25, false, true), zone(0.5, 0., 0.3, 0.25, false, true)];
+    pair[0].color = [84. / 255., 1., 84. / 255.];
+    pair[1].color = [84. / 255., 84. / 255., 1.];
+    let separate = render(&mut res, aspect, &pair, "separate-green-blue", 1., false);
+    assert!(pixel(&separate, 240, 270)[1] > pixel(&separate, 240, 270)[2]);
+    assert!(pixel(&separate, 720, 270)[2] > pixel(&separate, 720, 270)[1]);
+    assert_eq!(pixel(&separate, 480, 270), [25, 25, 25, 255]);
+    assert_eq!(
+        render(&mut res, aspect, &active, "default-after-colored", 1., false).bytes,
+        pixels.bytes,
+        "returning to native red must not reuse a stale color texture"
+    );
+
     // A gray underlay cannot detect channel/tint or HSV mistakes. Exercise the
-    // complete scene sampling with colored tiles and the native /3 Point RT.
+    // Complete scene sampling with colored tiles and the native /6 Point grid.
     for time in [1., 9.] {
         palette_scene();
         let source = screen_pixels();
@@ -84,6 +125,25 @@ async fn main() {
     assert_eq!(pixel(&inverted, 264, 164), [25, 25, 25, 255], "normal zones must open holes in an inverted layer");
     assert!(pixel(&inverted, 480, 270)[0] > pixel(&inverted, 480, 270)[1] + 10);
     native_reference(&holes, &inverted, 1., &[]);
+    // MilK combo 102: a white inverted field is cut by native-red normal
+    // rectangles. Those rectangles are holes, so their RGB cannot tint rims.
+    let mut white_holes = holes.clone();
+    white_holes[0].color = [1.; 3];
+    for disabled in [false, true] {
+        for z in &mut white_holes {
+            z.active = !disabled;
+        }
+        for time in [1., 9., 32.] {
+            let name = format!("white-inverted-holes-{}-{time}", if disabled { "disabled" } else { "active" });
+            let image = render(&mut res, aspect, &white_holes, &name, time, false);
+            let tinted = image
+                .bytes
+                .chunks_exact(4)
+                .filter(|p| p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 1)
+                .count();
+            assert_eq!(tinted, 0, "{name}: white inner and outer rims must stay neutral over gray, including displaced pixels");
+        }
+    }
     render(&mut res, aspect, &[zone(0., 0., 0.5, 0.25, false, false)], "disabled", 1., false);
 
     let mut ready_zone = zone(0., 0., 0.5, 0.25, false, false);
@@ -92,6 +152,15 @@ async fn main() {
     native_reference(&[ready_zone.clone()], &ready, 12., &[]);
     let ready_later = overlay_probe(&mut res, aspect, &[ready_zone.clone()], 12.05, &[], "ready-pulse");
     assert_ne!(ready.bytes, ready_later.bytes, "Ready must pulse at native shine speed");
+    let mut recorder_ready = ready_zone.clone();
+    recorder_ready.line2area = true;
+    for time in [2.5_f32, 2.6, 2.7, 2.8, 2.9] {
+        let image = render(&mut res, aspect, &[recorder_ready.clone()], "line2area-ready", time, false);
+        let baseline = render(&mut res, aspect, &[zone(0., 0., 0.5, 0.25, false, false)], "line2area-disabled", time, false);
+        let actual = pixel(&image, 480, 270)[0] as f32 - pixel(&baseline, 480, 270)[0] as f32;
+        let expected = 255. * 0.24 * ((time * 37.9).sin() * 0.5 + 1.);
+        assert!((actual - expected).abs() <= 2., "Line2Area two-pass Ready pulse: {actual} vs {expected}");
+    }
     ready_zone.invert = true;
     let ready_subtract = overlay_probe(&mut res, aspect, &[ready_zone.clone()], 12.1, &[], "ready-subtract");
     native_reference(&[ready_zone], &ready_subtract, 12.1, &[]);
@@ -102,6 +171,12 @@ async fn main() {
     let hovered_again = overlay_probe(&mut res, aspect, &active, 14.05, &touches, "hover-sdf-next");
     native_reference(&active, &hovered_again, 14.05, &touches);
     assert_ne!(hover.bytes, hovered_again.bytes, "hover SDF and shine must evolve");
+    let without_field = overlay_probe(&mut res, aspect, &[], 14.055, &touches, "hover-field-disappeared");
+    native_reference(&[], &without_field, 14.055, &touches);
+    assert!(
+        without_field.bytes.chunks_exact(4).any(|p| p != [25, 25, 25, 255]),
+        "infected held finger must retain hover after every field disappears"
+    );
     overlay_probe(&mut res, aspect, &active, 14.06, &[], "hover-hide-start");
     let hidden = overlay_probe(&mut res, aspect, &active, 14.17, &[], "hover-hidden");
     native_reference(&active, &hidden, 14.17, &[]);
@@ -206,6 +281,9 @@ async fn main() {
                 }
                 let tr = b.transform(t, aspect);
                 Some(block_shader::Zone {
+                    line2area: false,
+                    y_scale: 1.,
+                    color: block_shader::DEFAULT_BLOCK_COLOR,
                     center: tr.center,
                     half: tr.size.map(|v| v.abs() * 0.5),
                     angle: tr.rotation.to_radians(),
@@ -228,8 +306,117 @@ async fn main() {
     println!("All native GPU checks passed.");
 }
 
+fn next_native_material_probe(res: &mut Resource) {
+    let next = block_shader::BlockRenderer::default();
+    for aspect in [4. / 3., 16. / 9., 22. / 9.] {
+        res.camera.zoom.y = aspect;
+        set_camera(&res.camera);
+        for state in 0..3 {
+            for time in [0.1, 1., 9., 0.1] {
+                let mut z = zone(0., 0., 0.4, 0.2, false, state == 2);
+                z.ready = state == 1;
+                z.y_scale = 1.5 / aspect;
+                z.angle = 0.25;
+                let name = format!("next-ref-{aspect:.3}-{state}-{time:.2}");
+                let expected = render(res, aspect, &[z.clone()], &name, time, false);
+                // Next deliberately does not become a flat rectangle even when
+                // the legacy/simple option is enabled.
+                res.config.block_area_simple = true;
+                clear_background(Color::new(0.1, 0.1, 0.1, 1.));
+                res.time = time as f64;
+                next.draw_next(res, aspect, &[z.clone()], false, true, &[], false);
+                next.draw_next(res, aspect, &[z.clone()], false, false, &[], false);
+                let actual = screen_pixels();
+                assert!(
+                    expected.bytes == actual.bytes,
+                    "Next must use the official material, aspect={aspect} state={state} t={time}, first mismatch {:?}",
+                    expected.bytes.iter().zip(&actual.bytes).position(|(a, b)| a != b)
+                );
+                res.config.block_area_simple = false;
+                if state == 2 {
+                    // The existing extracted-shader oracle uses a fixed 960x540
+                    // viewport and 16:9 projection. Other aspects are compared
+                    // against the production native renderer above.
+                    if aspect == 16. / 9. {
+                        native_reference(&[z], &actual, time, &[]);
+                    }
+                    assert!(actual.bytes.chunks_exact(4).any(|p| p[0] > 180 && p[0] as u16 > p[1] as u16 * 2), "official bright ring absent");
+                }
+            }
+        }
+    }
+    println!("rpe-next official material: all phases/aspects/reverse times matched native renderer");
+}
+
+// Recorder dimensions exercise the production marker adapter, then the real
+// renderer. Gray input isolates forbidden red tint from colored scene pixels.
+fn viewport_matrix_probe(res: &mut Resource) {
+    let aspect = (screen_width() / screen_height()).min(16. / 9.);
+    let viewport_width = (screen_height() * aspect).round() as i32;
+    let x = (screen_width() as i32 - viewport_width) / 2;
+    res.camera.zoom = vec2(1., aspect);
+    res.camera.viewport = Some((x, 0, viewport_width, screen_height() as i32));
+    set_camera(&res.camera);
+    let marker = rpe_block::Marker::new(0, false, &AnimFloat::fixed(1.));
+    let from_rpe = |x: f32, y: f32, width: f32, height: f32, invert, active| {
+        let tr = marker.transform(
+            Vector::new(x * 2. / 1350., y * 2. / 900. / aspect),
+            Vector::new(width / 900., height / 900.) * (2. / 1350.),
+            Vector::repeat(900.),
+            0.,
+            aspect,
+        );
+        let mut zone = zone(tr.center.x, tr.center.y, tr.size.x / 2., tr.size.y / 2., invert, active);
+        zone.line2area = true;
+        zone.y_scale = tr.y_scale;
+        zone
+    };
+    let mut full = from_rpe(0., 0., 1350., 900., false, true);
+    full.color = [1.; 3];
+    for simple in [false, true] {
+        res.config.block_area_simple = simple;
+        for active in [false, true] {
+            full.active = active;
+            let name = format!("matrix-full-{simple}-{active}");
+            let image = render(res, aspect, &[full.clone()], &name, 32., false);
+            // Every viewport pixel must be covered (letterbox bars excluded).
+            for row in image.bytes.chunks_exact(image.width as usize * 4) {
+                for p in row[x as usize * 4..(x + viewport_width) as usize * 4].chunks_exact(4) {
+                    assert_ne!(p, [25, 25, 25, 255], "{name}: uncovered pixel in chart viewport");
+                }
+            }
+        }
+        // A slightly undersized white field and holes touching its top edge:
+        // unlike the earlier probe this stresses actual MilK dimensions.
+        for active in [false, true] {
+            let mut field = from_rpe(0., 0., 1250., 800., true, active);
+            field.color = [1.; 3];
+            let holes = [
+                field,
+                from_rpe(-385., 250., 300., 300., false, active),
+                from_rpe(-15., 50., 300., 300., false, active),
+                from_rpe(355., 250., 300., 300., false, active),
+            ];
+            for time in [1., 9., 32., 32.125, 1000.] {
+                let name = format!("matrix-white-{simple}-{active}-{time}");
+                let image = render(res, aspect, &holes, &name, time, false);
+                let tinted = image
+                    .bytes
+                    .chunks_exact(4)
+                    .filter(|p| p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 1)
+                    .count();
+                assert_eq!(tinted, 0, "{name}: red residue on white rims");
+            }
+        }
+    }
+    println!("Viewport matrix passed: {}x{}, chart aspect {aspect}", screen_width(), screen_height());
+}
+
 fn zone(x: f32, y: f32, hx: f32, hy: f32, invert: bool, active: bool) -> block_shader::Zone {
     block_shader::Zone {
+        line2area: false,
+        y_scale: 1.,
+        color: block_shader::DEFAULT_BLOCK_COLOR,
         center: Vector::new(x, y),
         half: Vector::new(hx, hy),
         angle: 0.,
@@ -351,7 +538,8 @@ fn palette_scene() {
 
 fn native_reference_scene(zones: &[Zone], port: &Image, time: f32, touches: &[(u64, Vec2)], input: Option<&Image>) {
     use miniquad::{TextureWrap, UniformType as U};
-    let source = std::fs::read_to_string("../_official_src/shader_code/Unlit_ActiveBlock.p0.txt").unwrap();
+    let root = std::env::var("PHIRA_OFFICIAL_SRC").unwrap_or_else(|_| "../legacy files/research/official_src".into());
+    let source = std::fs::read_to_string(format!("{root}/shader_code/Unlit_ActiveBlock.p0.txt")).unwrap();
     let fragment = source.split("#ifdef FRAGMENT").nth(1).unwrap();
     let fragment = &fragment[..fragment.rfind("\n#endif").unwrap()];
     let fragment = fragment
@@ -362,6 +550,7 @@ fn native_reference_scene(zones: &[Zone], port: &Image, time: f32, touches: &[(u
         .replace("SV_Target0", "gl_FragColor")
         .replace("textureLod(", "sampleLod(")
         .replace("texture(", "texture2D(")
+        .replace("texture2D(_SceneColor,", "sampleScene(")
         .replace("_Time", "uUnityTime")
         // Only texture plumbing changes: pack the four camera channels to fit
         // miniquad's sampler cache, preserving the complete native body.
@@ -374,7 +563,7 @@ fn native_reference_scene(zones: &[Zone], port: &Image, time: f32, touches: &[(u
         .replace("UNITY_LOCATION(9) uniform mediump sampler2D _DisplaceMap;", "")
         .replace(
             "void main()",
-            "uniform mediump sampler2D _Aux;\nvec4 sampleLod(sampler2D s, vec2 uv, float lod) { return texture2D(s, uv); }\nvoid main()",
+            "uniform mediump sampler2D _Aux;\nvec4 sampleLod(sampler2D s, vec2 uv, float lod) { return texture2D(s, uv); }\nvec4 sampleScene(vec2 uv) { vec2 size = floor(_ScreenParams.xy / 6.0); return texture2D(_SceneColor, (floor(clamp(uv, 0.0, 1.0) * size) + 0.5) / size); }\nvoid main()",
         );
     let vertex = r#"#version 100
 attribute vec3 position;
@@ -494,9 +683,20 @@ void main() {
     material.set_texture("_DisplaceMap", displace);
     material.set_texture("_SparkMap", spark);
     let noise = load(include_bytes!("../../assets/blockarea/FD_Noise_00000.png"), TextureWrap::Mirror);
-    // The independent oracle samples the original packed RGB565 data, rather
-    // than sharing the production shader's PNG recovery helper.
-    let packed = std::fs::read("target/block-area-native-textures/FD_Noise_00000.rgb565").unwrap();
+    // Accept original packed bytes for an independent asset audit. Without
+    // them, round-trip the lossless bit-replicated PNG into native RGB565;
+    // this checks shader arithmetic, not the original extraction process.
+    let packed = if let Ok(path) = std::env::var("PHIRA_NOISE_RGB565") {
+        std::fs::read(path).expect("PHIRA_NOISE_RGB565")
+    } else {
+        let image = image::load_from_memory(include_bytes!("../../assets/blockarea/FD_Noise_00000.png"))
+            .unwrap()
+            .to_rgb8();
+        image::imageops::flip_vertical(&image)
+            .pixels()
+            .flat_map(|p| (((p[0] as u16 >> 3) << 11) | ((p[1] as u16 >> 2) << 5) | (p[2] as u16 >> 3)).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
     unsafe {
         use miniquad::gl::*;
         let mut bound = 0;
@@ -557,22 +757,15 @@ void main() {
     material.set_texture("_Aux", aux);
     let compose: Vec<u8> = masks.rgba.chunks_exact(4).flat_map(|p| [p[0], 0, 0, 255]).collect();
     let effect: Vec<u8> = masks.rgba.chunks_exact(4).flat_map(|p| [p[1], p[2], 0, 255]).collect();
-    let scene: Vec<u8> = (0..180)
-        .flat_map(|y| {
-            (0..320).flat_map(move |x| {
-                input.map_or([25, 25, 25, 255], |image| {
-                    let i = ((y * 3 + 1) * 960 + x * 3 + 1) * 4;
-                    image.bytes[i..i + 4].try_into().unwrap()
-                })
-            })
-        })
-        .collect();
+    // Emulate the /6 SceneColor camera's pixel-center samples against a full
+    // copy, as production does without attaching a new framebuffer.
+    let scene: Vec<u8> = input.map_or_else(|| [25, 25, 25, 255].repeat(960 * 540), |image| image.bytes.clone());
     let compose = Texture2D::from_rgba8(masks.width as u16, masks.height as u16, &compose);
     compose.set_filter(FilterMode::Nearest);
     let effect = Texture2D::from_rgba8(masks.width as u16, masks.height as u16, &effect);
     effect.set_filter(FilterMode::Linear);
-    let scene = Texture2D::from_rgba8(320, 180, &scene);
-    scene.set_filter(FilterMode::Nearest);
+    let scene = Texture2D::from_rgba8(960, 540, &scene);
+    scene.set_filter(FilterMode::Linear);
     material.set_texture("_ComposeRT", compose);
     material.set_texture("_EffectRT", effect);
     material.set_texture("_SceneColor", scene);

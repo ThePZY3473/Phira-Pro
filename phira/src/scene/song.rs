@@ -1,16 +1,18 @@
 prpr_l10n::tl_file!("song");
+mod pack;
+mod preview;
 
 #[cfg(feature = "video")]
 use super::UnlockScene;
 use super::{
-    confirm_delete, confirm_dialog, fs_from_path, gen_custom_dir, import_chart_to, render_ldb, LdbDisplayItem, ProfileScene, RecordDetailScene,
+    confirm_delete, confirm_dialog, fs_from_path, gen_custom_dir, import_chart_to, render_release_to_refresh, ProfileScene, RecordDetailScene,
     ASSET_CHART_INFO,
 };
 use crate::{
-    charts_view::NEED_UPDATE,
+    charts_view::{delete_local_chart, NEED_UPDATE},
     client::{
-        basic_client_builder, recv_raw, Chart, ChartRef, ChartRefChartInfo, Client, Collection, CollectionUpdate, Permissions, Ptr, Record, User,
-        UserManager, CLIENT_TOKEN,
+        basic_client_builder, recv_raw, send_raw, Chart, ChartRef, ChartRefChartInfo, Client, Collection, CollectionUpdate, Permissions, Ptr, Record,
+        User, UserManager, CLIENT_TOKEN,
     },
     data::{BriefChartInfo, LocalChart},
     dir, get_data, get_data_mut, history,
@@ -26,7 +28,6 @@ use crate::{
 };
 use ::rand::{thread_rng, Rng};
 use anyhow::{bail, Context, Error, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
 use core::f32;
 use futures_util::StreamExt;
@@ -44,18 +45,18 @@ use prpr::{
     info::ChartInfo,
     judge::icon_index,
     scene::{
-        request_file, request_input, return_file, return_input, show_error, show_message, take_file, take_input, BasicPlayer, GameMode, LoadingScene,
-        LocalSceneTask, NextScene, RecordUpdateState, SaveFn, Scene, SimpleRecord, UpdateFn, UploadFn,
+        request_file, request_input, return_file, return_input, show_error, show_message, take_file, take_input, BasicPlayer, GameMode, GameScene,
+        LoadingScene, LocalSceneTask, NextScene, RecordUpdateState, SaveFn, Scene, SimpleRecord, UpdateFn, UploadFn, UploadScore,
     },
     task::Task,
     time::TimeManager,
-    ui::{button_hit, render_chart_info, ChartInfoEdit, DRectButton, Dialog, LoadingParams, LongTouchState, RectButton, Scroll, Ui, UI_AUDIO},
+    ui::{button_hit, render_chart_info, ChartInfoEdit, DRectButton, Dialog, LongTouchState, RectButton, Scroll, Ui, UI_AUDIO},
 };
 use regex::Regex;
 use reqwest::Method;
 use sanitize_filename::sanitize;
 use sasa::{AudioClip, Frame, Music, MusicParams};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -79,6 +80,51 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 // Things that need to be reloaded for chart info updates
 type LocalTuple = (String, ChartInfo, AudioClip, Illustration);
+
+fn chart_updates(local: &BriefChartInfo, remote: &Chart) -> (bool, bool) {
+    (
+        remote.updated > local.updated.or(local.created).unwrap_or(remote.created),
+        remote.chart_updated > local.chart_updated.or(local.created).unwrap_or(remote.created),
+    )
+}
+
+fn apply_remote_metadata(info: &mut ChartInfo, chart: &Chart) {
+    info.id = Some(chart.id);
+    info.created = Some(chart.created);
+    info.updated = Some(chart.updated);
+    info.uploader = Some(chart.uploader.id);
+    info.name.clone_from(&chart.name);
+    info.level.clone_from(&chart.level);
+    info.difficulty = chart.difficulty;
+    info.intro = chart.description.clone().unwrap_or_default();
+    info.charter.clone_from(&chart.charter);
+    info.composer.clone_from(&chart.composer);
+    info.illustrator.clone_from(&chart.illustrator);
+    info.tags.clone_from(&chart.tags);
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_sync_clears_the_prompt_without_changing_local_files() {
+    let created = DateTime::from_timestamp(10, 0).unwrap();
+    let updated = DateTime::from_timestamp(20, 0).unwrap();
+    let remote: Chart = serde_json::from_value(json!({
+        "id": 1, "name": "Updated title", "level": "IN Lv.12", "difficulty": 12,
+        "charter": "", "composer": "", "illustrator": "",
+        "ranked": false, "reviewed": false, "stable": false, "stableRequest": false,
+        "illustration": "", "preview": "", "file": "",
+        "uploader": 1, "created": created, "updated": updated, "chartUpdated": created,
+    })).unwrap();
+    let mut local = ChartInfo { created: Some(created), chart_updated: Some(created), ..Default::default() };
+    assert_eq!(chart_updates(&local.clone().into(), &remote), (true, false));
+    let music = local.music.clone();
+    apply_remote_metadata(&mut local, &remote);
+    assert_eq!(local.name, remote.name);
+    assert_eq!(local.music, music);
+    assert_eq!(local.chart_updated, Some(created));
+    let persisted: ChartInfo = serde_yaml::from_str(&serde_yaml::to_string(&local).unwrap()).unwrap();
+    assert_eq!(chart_updates(&persisted.into(), &remote), (false, false));
+}
 
 static CONFIRM_CKSUM: AtomicBool = AtomicBool::new(false);
 static UPLOAD_NOT_SAVED: AtomicBool = AtomicBool::new(false);
@@ -152,11 +198,12 @@ fn edit_transit() -> Option<f32> {
 }
 
 fn create_music(clip: AudioClip) -> Result<Music> {
+    let amplifier = get_data().config.music_amplifier(&clip, get_data().config.volume_music * 0.7);
     let mut music = UI_AUDIO.with(|it| {
         it.borrow_mut().create_music(
             clip,
             MusicParams {
-                amplifier: get_data().config.volume_music * 0.7,
+                amplifier,
                 loop_mix_time: 0.,
                 ..Default::default()
             },
@@ -168,9 +215,12 @@ fn create_music(clip: AudioClip) -> Result<Music> {
 
 fn with_effects((mut frames, sample_rate): (Vec<Frame>, u32), range: Option<(f32, f32)>) -> Result<AudioClip> {
     if let Some((begin, end)) = range {
-        frames.drain(((end * sample_rate as f32) as usize).min(frames.len())..);
-        frames.drain(..((begin * sample_rate as f32) as usize));
+        let start = ((begin * sample_rate as f32) as usize).min(frames.len());
+        let end = ((end * sample_rate as f32) as usize).clamp(start, frames.len());
+        frames.truncate(end);
+        frames.drain(..start);
     }
+    anyhow::ensure!(!frames.is_empty(), "empty song preview");
     let len = (0.8 * sample_rate as f64) as usize;
     let len = len.min(frames.len() / 2);
     for (i, frame) in frames[..len].iter_mut().enumerate() {
@@ -235,11 +285,6 @@ impl Downloading {
         if let Some(res) = self.task.take() {
             match res {
                 Err(err) => {
-                    let path = format!("{}/{}", dir::downloaded_charts()?, self.info.id.unwrap());
-                    let path = Path::new(&path);
-                    if path.exists() {
-                        std::fs::remove_dir_all(path)?;
-                    }
                     show_error(err.context(tl!("dl-failed")));
                     Ok(Some(None))
                 }
@@ -275,7 +320,7 @@ impl SideContent {
     fn width(&self) -> f32 {
         match self {
             Self::Edit => 0.9,
-            Self::Leaderboard => 0.94,
+            Self::Leaderboard => 1.16,
             Self::Info => 0.75,
             Self::Mods => 0.8,
         }
@@ -287,17 +332,18 @@ struct StableR {
     status: i8,
 }
 
-#[derive(Deserialize)]
 struct LdbItem {
-    #[serde(flatten)]
     pub inner: Record,
-    pub rank: u32,
-    #[serde(skip, default)]
+    pub rank: Option<u32>,
+    pub origin: Origin,
     pub btn: RectButton,
 }
 
 #[path = "../leaderboard.rs"]
 mod leaderboard;
+use leaderboard::{BoardSource, Origin, RankState};
+#[path = "../leaderboard_view.rs"]
+mod leaderboard_view;
 
 pub struct SongScene {
     illu: Illustration,
@@ -316,6 +362,11 @@ pub struct SongScene {
 
     load_task: Option<Task<Result<Option<Arc<Chart>>>>>,
     entity: Option<Chart>,
+    ppsr_analysis_task: LocalTask<Result<crate::plugins::SelectedOutput>>,
+    ppsr_analysis_started: bool,
+    ppsr_collapsed: bool,
+    ppsr_toggle: DRectButton,
+    ppsr_panel: crate::plugins::PpsrPanelState,
     info: BriefChartInfo,
     local_path: Option<String>,
 
@@ -338,6 +389,7 @@ pub struct SongScene {
     edit_scroll: Scroll,
 
     mods: Mods,
+    selection_only_detail: bool,
     mod_btn: RectButton,
     mod_scroll: Scroll,
     mod_btns: Vec<(DRectButton, bool)>,
@@ -348,20 +400,34 @@ pub struct SongScene {
     save_task: Option<Task<Result<LocalTuple>>>,
     upload_task: Option<Task<Result<BriefChartInfo>>>,
 
-    ldb: Option<(Option<u32>, Vec<LdbItem>)>,
-    ldb_task: Option<Task<Result<Vec<LdbItem>>>>,
+    ldb: Vec<LdbItem>,
+    ldb_official: Option<Vec<Record>>,
+    ldb_pro: Option<Vec<Record>>,
+    ldb_official_task: Option<Task<Result<Vec<Record>>>>,
+    ldb_pro_task: Option<Task<Result<Vec<Record>>>>,
+    ldb_official_rank_task: Option<Task<Result<RankState>>>,
+    ldb_rank_task: Option<Task<Result<Option<u32>>>>,
+    ldb_official_rank: RankState,
+    ldb_pro_rank: RankState,
+    ldb_official_failed: bool,
+    ldb_pro_failed: bool,
+    ldb_source: BoardSource,
+    ldb_controls: leaderboard_view::Controls,
+    ldb_account: Option<i32>,
     ldb_btn: RectButton,
     ldb_scroll: Scroll,
     ldb_fader: Fader,
-    /// 榜单模式：0=分数 1=无暇 2=准度 3=本地记录。
+    /// 排序指标：0=分数 1=无瑕度 2=准度；榜源独立切换。
     ldb_mode: u8,
-    ldb_btn_score: DRectButton,
-    ldb_btn_std: DRectButton,
-    ldb_btn_acc: DRectButton,
-    ldb_btn_local: DRectButton,
-    /// 本地记录榜单（模式 3 用）。
+    /// 本地记录榜单。
     ldb_local: Vec<(history::Record, RectButton)>,
     ldb_local_revision: u64,
+    replay_manage_btn: DRectButton,
+    replay_filter_btn: DRectButton,
+    replay_filter: u8,
+    replay_rules_btn: DRectButton,
+    replay_rules: Vec<(String, String)>,
+    replay_rule: Option<String>,
     /// 上次同步黑名单时的版本号；黑名单增删后据此重新拉取榜单。
     ldb_bl_ver: u32,
 
@@ -382,11 +448,12 @@ pub struct SongScene {
     tags: TagsDialog,
 
     rate_dialog: RateDialog,
-    rate_task: Option<Task<Result<()>>>,
+    rate_task: Option<Task<Result<crate::client::ChartRating>>>,
 
     should_update: Arc<AtomicBool>,
 
-    my_rating_task: Option<Task<Result<i16>>>,
+    my_rating_task: Option<Task<Result<crate::client::ChartRating>>>,
+    pro_rating_average: Option<(f64, u64)>,
     my_rate_score: Option<i16>,
 
     stabilize_task: Option<Task<Result<()>>>,
@@ -423,11 +490,16 @@ pub struct SongScene {
     autocomplete_task: Option<Task<Result<String>>>,
 
     export_task: Option<mpsc::Receiver<Result<()>>>,
+    export_pass_rate: Option<std::path::PathBuf>,
+    pack_view: Option<pack::PackView>,
 }
 
 impl SongScene {
     pub fn new(mut chart: ChartItem, local_path: Option<String>, icons: Arc<Icons>, rank_icons: [SafeTexture; 8], mods: Mods) -> Self {
         if let Some(path) = &local_path {
+            if let Some(local) = get_data().charts.iter().find(|local| &local.local_path == path) {
+                chart.info = local.info.clone();
+            }
             if let Some(id) = path.strip_prefix("download/") {
                 chart.info.id = Some(id.parse().unwrap());
             }
@@ -471,6 +543,7 @@ impl SongScene {
             illu,
 
             first_in: true,
+            pack_view: None,
 
             back_btn: RectButton::new(),
             play_btn: DRectButton::new(),
@@ -491,8 +564,7 @@ impl SongScene {
                             Some((info.preview_start, info.preview_end.unwrap_or(info.preview_start + 15.))),
                         )
                     } else {
-                        let chart = Ptr::<Chart>::new(id.unwrap()).fetch().await?;
-                        with_effects(AudioClip::decode(chart.preview.fetch().await?.to_vec())?, None)
+                        preview::load_remote(id.context("missing chart id")?).await
                     }
                 }
             })),
@@ -503,6 +575,11 @@ impl SongScene {
                 id.map(|it| Task::new(async move { Ptr::new(it).fetch_opt().await }))
             },
             entity: None,
+            ppsr_analysis_task: None,
+            ppsr_analysis_started: false,
+            ppsr_collapsed: false,
+            ppsr_toggle: DRectButton::new(),
+            ppsr_panel: crate::plugins::PpsrPanelState::default(),
             info: chart.info,
             local_path,
 
@@ -525,6 +602,7 @@ impl SongScene {
             edit_scroll: Scroll::new(),
 
             mods,
+            selection_only_detail: false,
             mod_btn: RectButton::new(),
             mod_scroll: Scroll::new(),
             mod_btns: Vec::new(),
@@ -535,18 +613,32 @@ impl SongScene {
             save_task: None,
             upload_task: None,
 
-            ldb: None,
-            ldb_task: None,
+            ldb: Vec::new(),
+            ldb_official: None,
+            ldb_pro: None,
+            ldb_official_task: None,
+            ldb_pro_task: None,
+            ldb_official_rank_task: None,
+            ldb_rank_task: None,
+            ldb_official_rank: RankState::Loading,
+            ldb_pro_rank: RankState::Loading,
+            ldb_official_failed: false,
+            ldb_pro_failed: false,
+            ldb_source: if id.is_none() { BoardSource::Local } else { BoardSource::Pro },
+            ldb_controls: leaderboard_view::Controls::default(),
+            ldb_account: get_data().me.as_ref().map(|it| it.id),
             ldb_btn: RectButton::new(),
             ldb_scroll: Scroll::new(),
             ldb_fader: Fader::new().with_distance(0.12),
             ldb_mode: 0,
-            ldb_btn_score: DRectButton::new(),
-            ldb_btn_std: DRectButton::new(),
-            ldb_btn_acc: DRectButton::new(),
-            ldb_btn_local: DRectButton::new(),
             ldb_local: Vec::new(),
             ldb_local_revision: u64::MAX,
+            replay_manage_btn: DRectButton::new(),
+            replay_filter_btn: DRectButton::new(),
+            replay_filter: 0,
+            replay_rules_btn: DRectButton::new(),
+            replay_rules: Vec::new(),
+            replay_rule: None,
             ldb_bl_ver: crate::blacklist::version(),
 
             info_btn: RectButton::new(),
@@ -574,16 +666,11 @@ impl SongScene {
                 None
             } else {
                 id.map(|id| {
-                    Task::new(async move {
-                        #[derive(Deserialize)]
-                        struct Resp {
-                            score: i16,
-                        }
-                        let resp: Resp = recv_raw(Client::get(format!("/chart/{id}/rate"))).await?.json().await?;
-                        Ok(resp.score)
-                    })
+                    let signed_in = get_data().me.is_some();
+                    Task::new(crate::client::pro_chart_rating(id, signed_in))
                 })
             },
+            pro_rating_average: None,
             my_rate_score: None,
 
             stabilize_task: None,
@@ -619,7 +706,40 @@ impl SongScene {
             autocomplete_task: None,
 
             export_task: None,
+            export_pass_rate: None,
         }
+    }
+
+    pub(crate) fn prevent_play(&mut self) {
+        self.selection_only_detail = true;
+    }
+
+    fn start_ppsr_analysis(&mut self) {
+        if self.ppsr_analysis_started || !crate::plugins::chart_selected_needed() {
+            return;
+        }
+        let Some(path) = self.local_path.clone() else { return };
+        self.ppsr_analysis_started = true;
+        let job = crate::plugins::begin_chart_selected();
+        let chart_set = if matches!(self.chart_type, ChartType::Integrated) {
+            "phigros"
+        } else {
+            "phira"
+        };
+        let root = dir::charts();
+        self.ppsr_analysis_task = Some(Box::pin(async move {
+            let source = if path.starts_with(':') {
+                // Platform-bundled assets are read through the platform loader.
+                // Parsing, feature extraction and the model still run off-thread.
+                let mut fs = fs_from_path(&path)?;
+                let info = fs::load_info(fs.as_mut()).await?;
+                let bytes = GameScene::load_chart_bytes(fs.as_mut(), &info).await?;
+                crate::plugins::SelectedSource::Embedded { info, bytes }
+            } else {
+                crate::plugins::SelectedSource::Local(std::path::PathBuf::from(root?).join(path))
+            };
+            crate::plugins::run_selected(job, source, chart_set).await
+        }));
     }
 
     fn start_download(&mut self) -> Result<()> {
@@ -649,6 +769,7 @@ impl SongScene {
             atomicity: atomicity.clone(),
             task: Task::new({
                 let path = format!("{}/{}", dir::downloaded_charts()?, Uuid::new_v4());
+                let def_illu = BLACK_TEXTURE.clone();
                 async move {
                     let path = std::path::Path::new(&path);
                     tokio::fs::create_dir(path).await?;
@@ -664,7 +785,7 @@ impl SongScene {
                         } else {
                             req
                         };
-                        let res = req.send().await.with_context(|| tl!("request-failed"))?.error_for_status()?;
+                        let res = send_raw(req).await.with_context(|| tl!("request-failed"))?.error_for_status()?;
                         let size = res.content_length();
                         let mut stream = res.bytes_stream();
                         let mut count = 0;
@@ -695,11 +816,8 @@ impl SongScene {
                         *prog.lock().unwrap() = None;
                     }
                     let mut info: ChartInfo = serde_yaml::from_reader(dir.open("info.yml")?)?;
-                    info.id = Some(entity.id);
-                    info.created = Some(entity.created);
-                    info.updated = Some(entity.updated);
+                    apply_remote_metadata(&mut info, &entity);
                     info.chart_updated = Some(entity.chart_updated);
-                    info.uploader = Some(entity.uploader.id);
                     serde_yaml::to_writer(dir.create("info.yml")?, &info)?;
 
                     if prog_wk.strong_count() == 0 {
@@ -723,11 +841,11 @@ impl SongScene {
                         std::fs::rename(path, to_path)?;
                     }
 
-                    let tuple = load_local_tuple(&local_path, BLACK_TEXTURE.clone(), info).await?;
+                    let tuple = load_local_tuple(&local_path, def_illu, info).await?;
 
                     Ok((
                         LocalChart {
-                            info: entity.to_info(),
+                            info: tuple.1.clone().into(),
                             local_path,
                             record: None,
                             mods: Mods::default(),
@@ -741,18 +859,76 @@ impl SongScene {
     }
 
     fn load_ldb(&mut self) {
-        if get_data().config.offline_mode {
-            return;
-        }
-        let Some(id) = self.info.id else { return };
-        if self.ldb_mode == 3 {
-            // 本地记录不走网络。
-            return;
-        }
-        self.ldb = None;
-        let mode = self.ldb_mode;
         let me = get_data().me.as_ref().map(|it| it.id);
-        self.ldb_task = Some(Task::new(leaderboard::load(id, mode, me)));
+        self.ldb_account = me;
+        self.ldb_official_task = None;
+        self.ldb_pro_task = None;
+        self.ldb_official_rank_task = None;
+        self.ldb_rank_task = None;
+        self.ldb_official = None;
+        self.ldb_pro = None;
+        self.ldb_official_failed = false;
+        self.ldb_pro_failed = false;
+        self.ldb.clear();
+        let Some(id) = self.info.id else {
+            self.ldb_official_rank = RankState::NoRecord;
+            self.ldb_pro_rank = RankState::NoRecord;
+            return;
+        };
+        if get_data().config.offline_mode {
+            self.ldb_official_rank = RankState::Offline;
+            self.ldb_pro_rank = RankState::Offline;
+            return;
+        }
+        let mode = self.ldb_mode;
+        self.ldb_official_rank = match (me, mode) {
+            (None, _) => RankState::SignIn,
+            (_, 2) => RankState::Unsupported,
+            _ => RankState::Loading,
+        };
+        self.ldb_official_task = Some(Task::new(leaderboard::load(id, mode, Origin::Official, me)));
+        self.ldb_pro_rank = match (me, mode) {
+            (None, _) => RankState::SignIn,
+            (_, 2) => RankState::Unsupported,
+            _ => RankState::Loading,
+        };
+        if let Some(me) = me {
+            if mode != 2 {
+                self.ldb_official_rank_task = Some(Task::new(leaderboard::load_official_rank(id, mode, me)));
+            }
+            self.ldb_pro_task = Some(Task::new(leaderboard::load(id, mode, Origin::Pro, Some(me))));
+            if mode != 2 {
+                let metric = if mode == 1 { "stdScore" } else { "score" };
+                self.ldb_rank_task = Some(Task::new(crate::client::pro_player_rank(id, me, metric)));
+            }
+        }
+    }
+
+    fn rebuild_online_ldb(&mut self) {
+        self.ldb = leaderboard::select(
+            self.ldb_official.as_deref().unwrap_or_default(),
+            self.ldb_pro.as_deref().unwrap_or_default(),
+            self.ldb_source,
+            self.ldb_mode,
+            self.ldb_account,
+        );
+        self.ldb.retain(|it| !crate::blacklist::contains(it.inner.player.id));
+        for item in &self.ldb {
+            UserManager::request(item.inner.player.id);
+        }
+        self.ldb_bl_ver = crate::blacklist::version();
+    }
+
+    fn ldb_rank_text(state: RankState) -> String {
+        match state {
+            RankState::Ranked(rank) => format!("#{rank}"),
+            RankState::Loading => tl!("ldb-loading").into_owned(),
+            RankState::NoRecord => tl!("ldb-no-record").into_owned(),
+            RankState::Unavailable => tl!("ldb-unavailable").into_owned(),
+            RankState::SignIn => tl!("ldb-sign-in").into_owned(),
+            RankState::Offline => tl!("ldb-offline").into_owned(),
+            RankState::Unsupported => tl!("ldb-rank-unsupported").into_owned(),
+        }
     }
 
     /// 重建「本地记录」榜单（仅当前谱面的历史成绩，按分数降序、准度平局取高）。
@@ -764,7 +940,31 @@ impl SongScene {
         } else {
             return;
         };
-        let mut recs: Vec<crate::history::Record> = crate::history::all().into_iter().filter(|it| it.key == key).collect();
+        let mut recs = crate::replay::library::board_records(&key);
+        self.replay_rules.clear();
+        for rec in &recs {
+            let key = rec.replay_rules.clone().unwrap_or_else(|| "unknown".into());
+            if !self.replay_rules.iter().any(|(k, _)| k == &key) {
+                let label = format!(
+                    "{} · {}",
+                    rec.replay_mode.as_deref().unwrap_or("规则未记录"),
+                    rec.replay_speed.map_or("速度未记录".into(), |s| format!("{s:.2}×"))
+                );
+                self.replay_rules.push((key, label));
+            }
+        }
+        let labels: Vec<_> = self.replay_rules.iter().map(|(_, label)| label.clone()).collect();
+        for (i, (_, label)) in self.replay_rules.iter_mut().enumerate() {
+            if labels.iter().filter(|other| *other == &labels[i]).count() > 1 {
+                *label = format!("{} · 配置{}", labels[i], i + 1);
+            }
+        }
+        recs.retain(|r| {
+            self.replay_rule
+                .as_ref()
+                .is_none_or(|key| r.replay_rules.as_deref().unwrap_or("unknown") == key)
+        });
+        recs.retain(|r| self.replay_filter == 0 || (self.replay_filter == 2) == r.replay_imported);
         recs.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
@@ -787,9 +987,15 @@ impl SongScene {
                 new_rec.max_combo,
                 new_rec.num_of_notes,
                 new_rec.counts,
+                new_rec.grade_counts,
+                new_rec.grading,
                 &new_rec.hist,
                 new_rec.std,
+                true,
             );
+        }
+        if new_rec.grading.is_some_and(|g| g.detailed) {
+            return Ok(());
         }
         let rec = get_data_mut()
             .charts
@@ -832,6 +1038,8 @@ impl SongScene {
         if let Some(local_path) = &self.local_path {
             self.menu_options.push("exercise");
             self.menu_options.push("offset");
+            self.menu_options.push("pass-rate-edit");
+            self.menu_options.push("pass-rate-export");
             if get_data()
                 .charts
                 .iter()
@@ -880,6 +1088,10 @@ impl SongScene {
     }
 
     fn launch(&mut self, mode: GameMode, force_unlock: bool) -> Result<()> {
+        if self.selection_only_detail {
+            show_message("请返回选谱列表选择谱面").warn();
+            return Ok(());
+        }
         let local_path = self.local_path.as_ref().unwrap();
         let is_unlock = force_unlock
             || (mode == GameMode::Normal
@@ -912,29 +1124,29 @@ impl SongScene {
         record: Option<SimpleRecord>,
         is_unlock: bool,
     ) -> Result<LocalSceneTask> {
+        // Preset judgement mods must survive the per-chart mod assignment below.
+        let mods = get_data().config.chart_mods(mods);
+        let run_config = get_data().config.clone();
         let mut fs = fs_from_path(local_path)?;
         let can_rated = id.is_some() || local_path.starts_with(':');
         #[cfg(feature = "video")]
         let local_path = local_path.to_owned();
-        #[cfg(record)]
+        // 是否计入成绩：与上传闸门同口径——本局未改动判定 / 玩法（`is_official_play`）、
+        // 非离线、且谱面可计成绩。
         let rated = {
-            let config = &get_data().config;
-            // 开「上传成绩」会把本局的 mod 强制回官方，所以判定"计不计成绩"时也按官方口径看 mod。
-            let unrated = mods.intersects(Mods::UNRATED) && !config.upload_record;
-            config.upload_record && !config.offline_mode && can_rated && !unrated && !config.use_keyboard && config.speed >= 1.0 - 1e-3
+            let config = &run_config;
+            !config.offline_mode && can_rated && config.is_official_play(mods)
         };
-        #[cfg(not(record))]
-        let rated = false;
         if !rated && can_rated && mode == GameMode::Normal {
             show_message(tl!("warn-unrated")).warn();
         }
         // Phira Pro：回放录制。仅在正常游玩（非自动）时挂载。
-        let replay_rec = if mode == GameMode::Normal && !get_data().config.autoplay() {
+        let replay_rec = if matches!(mode, GameMode::Normal) && !run_config.autoplay() {
             let chart = match id {
                 Some(id) => Some(crate::replay::ChartRef::Id(id)),
                 None => Some(crate::replay::ChartRef::Local(local_path.to_owned())),
             };
-            let cfg = get_data().config.clone();
+            let cfg = run_config.clone();
             Some(crate::replay::recorder(chart, cfg.offset, cfg.speed, mods.bits() as u32))
         } else {
             None
@@ -944,7 +1156,8 @@ impl SongScene {
         let save_fn: Option<SaveFn> = Some(Box::new({
             let local_path = local_path.to_string();
             let chart_id = id;
-            move |new_rec| -> Result<()> {
+            move |new_rec, rated| -> Result<()> {
+                crate::plugins::result(&new_rec);
                 // 本地成绩历史：每一局都记一条（与「最佳成绩」的更新互相独立）。
                 if new_rec.num_of_notes > 0 {
                     let (name, level, difficulty) = get_data()
@@ -964,18 +1177,31 @@ impl SongScene {
                         new_rec.max_combo,
                         new_rec.num_of_notes,
                         new_rec.counts,
+                        new_rec.grade_counts,
+                        new_rec.grading,
                         &new_rec.hist,
                         new_rec.std,
+                        rated,
                     )
                     .ok();
                     // 回放落盘：与成绩历史用同一时间戳命名，详情页据此按 key+time 命中。
                     if let Some(time) = time {
-                        crate::replay::save_recording(&crate::replay::key_for(chart_id, Some(local_path.as_str())), time);
+                        let key = crate::replay::key_for(chart_id, Some(local_path.as_str()));
+                        if let Some(path) = crate::replay::save_recording(&key, time) {
+                            crate::history::attach_replay(&key, time, &path)?;
+                        }
                     } else {
                         crate::replay::discard_recording();
                     }
                 } else {
                     crate::replay::discard_recording();
+                }
+                if new_rec.grading.is_some_and(|g| g.detailed) {
+                    return Ok(());
+                }
+                // Unrated plays keep their history and replay, but never touch PB.
+                if !rated {
+                    return Ok(());
                 }
                 let rec = get_data_mut()
                     .charts
@@ -996,34 +1222,25 @@ impl SongScene {
             }
         }));
 
+        let practice_source = local_path.to_owned();
         Ok(Some(Box::pin(async move {
             let mut info = fs::load_info(fs.as_mut()).await?;
             info.id = id;
-            let mut config = get_data().config.clone();
+            if update_fn.is_some() {
+                crate::replay::library::record_identity(fs.as_mut(), &info).await?;
+            }
+            let mut config = run_config;
+            config.practice_local_path = Some(practice_source);
+            if matches!(mode, GameMode::Normal | GameMode::PassRate) {
+                config.pass_rate_path = Some(crate::pass_rate::path(config.practice_local_path.as_deref().unwrap())?);
+            }
             config.player_name = get_data()
                 .me
                 .as_ref()
                 .map(|it| it.name.clone())
                 .unwrap_or_else(|| tl!("guest").into_owned());
-            config.res_pack_path = {
-                let id = get_data().respack_id;
-                if id == 0 {
-                    None
-                } else {
-                    Some(format!("{}/{}", dir::respacks()?, get_data().respacks[id - 1]))
-                }
-            };
-            let chart_updated = info.chart_updated;
+            config.res_pack_path = get_data().selected_respack_path()?;
             config.mods = mods;
-            // 开「上传成绩」时本局强制按官方默认判定 / 玩法（忽略谱面的 mod 选择）。
-            #[cfg(record)]
-            if config.upload_record {
-                let mut m = config.mods;
-                config.force_official_play(&mut m);
-            }
-            // 联机对战必须保证公平：把任何改动过的判定 / 玩法选项临时还原成官方默认值
-            // （自动游玩 / 全屏判定 / 严格判定 / 判定窗口 / 晚按补偿 / 黄红键保护 / 尾判 /
-            // 血条倍率 / 降速 / 键盘模式等）。只作用于本局用的配置副本，不动玩家保存的设置。
             let preload = LoadingScene::load(fs.as_mut(), &info.illustration).await?;
             if let Some(output) = background_output {
                 *output.lock().unwrap() = Some(preload.1.clone());
@@ -1034,45 +1251,20 @@ impl SongScene {
                 rks: it.rks,
                 historic_best: record.map_or(0, |it| it.score as u32),
             });
-            let upload_fn: Option<UploadFn> = Some(Arc::new(move |data: Vec<u8>| {
+            let upload_fn: Option<UploadFn> = Some(Arc::new(move |score: UploadScore| {
                 Task::new(async move {
-                    #[derive(Serialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct Req {
-                        chart: i32,
-                        token: String,
-                        chart_updated: Option<DateTime<Utc>>,
-                    }
-                    #[derive(Deserialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct Resp {
-                        id: i32,
-                        exp_delta: f64,
-                        new_best: bool,
-                        improvement: u32,
-                        new_rks: f32,
-                    }
-                    let body = Req {
-                        chart: id.unwrap(),
-                        token: STANDARD.encode(data),
-                        chart_updated,
-                    };
-                    let resp: Resp = recv_raw(crate::client::pro_score_upload(&body)?).await?.json().await?;
-                    leaderboard::invalidate(id.unwrap());
-                    RECORD_ID.store(resp.id, Ordering::Relaxed);
+                    let resp = crate::client::pro_upload_score(&score).await?;
+                    leaderboard::invalidate(id.unwrap_or(score.chart));
+                    RECORD_ID.store(resp.id as i32, Ordering::Relaxed);
                     Ok(RecordUpdateState {
                         best: resp.new_best,
                         improvement: resp.improvement,
-                        gain_exp: resp.exp_delta as f32,
-                        new_rks: Some(resp.new_rks),
                     })
                 })
             }));
-            // 成绩上传默认关（上游同为默认关）：关掉时 upload_fn 置 None。
-            // 能否上传最终由 prpr 侧的 `Config::is_official_play` 决定——改动过判定 /
-            // 玩法的对局一律不上传。
-            #[cfg(record)]
-            let upload_fn = upload_fn.filter(|_| get_data().config.upload_record && !crate::client::pro_api_url().is_empty());
+            // 上传门槛：需要有登录账号（未登录不产生上传任务）；能否上传最终由 prpr 侧的
+            // `Config::is_official_play` 决定——改动过判定 / 玩法的对局一律不上传。
+            let upload_fn = upload_fn.filter(|_| get_data().me.is_some() && !config.mods.contains(Mods::PERFECT_SOUND));
             if is_unlock {
                 #[cfg(not(feature = "video"))]
                 {
@@ -1200,119 +1392,223 @@ impl SongScene {
     }
 
     fn side_ldb(&mut self, ui: &mut Ui, rt: f32) {
-        let pad = 0.03;
-        let width = self.side_content.width() - pad;
-        ui.dy(0.03);
-
-        // Reuse sorted records and buttons until a play/import changes history.
-        if self.ldb_mode == 3 && self.ldb_local_revision != history::revision() {
+        let width = self.side_content.width();
+        let height = ui.top * 2.;
+        let local = self.ldb_source == BoardSource::Local;
+        if local && self.ldb_local_revision != history::revision().wrapping_add(crate::replay::library::revision()) {
             self.rebuild_local_ldb();
-            self.ldb_local_revision = history::revision();
+            self.ldb_local_revision = history::revision().wrapping_add(crate::replay::library::revision());
         }
-
-        // 模式切换按钮行：[本地记录] [分数] [无暇] [准度]
-        let bw = 0.15;
-        let bh = 0.075;
-        let gap = 0.008;
-        let total = bw * 4. + gap * 3.;
-        let mut bx = width - total;
-        let labels = [
-            (tl!("ldb-local"), 3u8, &mut self.ldb_btn_local),
-            (tl!("ldb-score"), 0u8, &mut self.ldb_btn_score),
-            (tl!("ldb-std"), 1u8, &mut self.ldb_btn_std),
-            (tl!("ldb-acc"), 2u8, &mut self.ldb_btn_acc),
-        ];
-        for (label, mode, btn) in labels {
-            let r = Rect::new(bx, 0.01, bw, bh);
-            let active = self.ldb_mode == mode;
-            // 沿用官方样式：选中项白底，未选中深底，不再用自定义黄色高亮。
-            btn.render_text(ui, r, rt, label.as_ref(), 0.42, active);
-            bx += bw + gap;
-        }
-
-        let title = if self.ldb_mode == 3 { tl!("ldb-local-title") } else { tl!("ldb") };
-        if self.ldb_mode == 3 && self.ldb_local.is_empty() {
-            // 本地榜为空：给出明确提示，避免误以为加载不出来。
-            ui.dy(0.01);
-            ui.text(title.as_ref()).size(0.9).draw_using(&BOLD_FONT);
-            ui.dy(0.28);
-            ui.text(tl!("ldb-local-empty"))
-                .pos(width / 2., 0.)
-                .anchor(0.5, 0.)
-                .size(0.085)
-                .color(semi_white(0.65))
-                .draw();
-            return;
-        }
-        let items: Vec<LdbDisplayItem> = if self.ldb_mode == 3 {
-            // 本地记录：本机成绩都是自己的，行内显示当前账号的头像与昵称。
-            let me_id = crate::get_data().me.as_ref().map(|it| it.id).unwrap_or(-1);
-            if me_id >= 0 {
-                UserManager::request(me_id);
-            }
-            // Format only rows near the viewport. The shared renderer still
-            // visits every row to preserve scroll height and clear hit boxes.
-            let off = self.ldb_scroll.y_scroller.offset;
-            let first = ((off - 0.3).max(0.) / 0.14) as usize;
-            let last = ((off + ui.top * 2. + 0.3) / 0.14).ceil().max(0.) as usize;
-            self.ldb_local
-                .iter_mut()
-                .enumerate()
-                .map(|(i, (rec, btn))| LdbDisplayItem {
-                    player_id: me_id,
-                    rank: i as u32 + 1,
-                    score: if (first..=last).contains(&i) {
-                        format!("{:07}", rec.score)
-                    } else {
-                        String::new()
-                    },
-                    alt: (first..=last).contains(&i).then(|| format!("{:.2}%", rec.accuracy * 100.)),
-                    btn,
-                })
-                .collect()
-        } else {
-            self.ldb
-                .as_mut()
-                .map(|it| {
-                    it.1.iter_mut()
-                        .map(|it| {
-                            let std = self.ldb_mode == 1;
-                            let acc = self.ldb_mode == 2;
-                            LdbDisplayItem {
-                                player_id: it.inner.player.id,
-                                rank: it.rank,
-                                score: if std {
-                                    format!("{:07}", it.inner.std_score.unwrap_or(0.) as i64)
-                                } else if acc {
-                                    format!("{:.2}%", it.inner.accuracy * 100.)
-                                } else {
-                                    format!("{:07}", it.inner.score)
-                                },
-                                alt: Some(if std {
-                                    format!("{:.2}ms", it.inner.std.unwrap_or(0.) * 1000.)
-                                } else if acc {
-                                    format!("{:07}", it.inner.score)
-                                } else {
-                                    format!("{:.2}%", it.inner.accuracy * 100.)
-                                }),
-                                btn: &mut it.btn,
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+        let source = match self.ldb_source {
+            BoardSource::Pro => 0,
+            BoardSource::Mixed => 1,
+            BoardSource::Local => 2,
         };
-        render_ldb(
-            ui,
-            title.as_ref(),
-            self.side_content.width(),
-            self.ldb_mode == 3,
-            rt,
-            &mut self.ldb_scroll,
-            &mut self.ldb_fader,
-            &self.icons.user,
-            Some(items.into_iter()),
-        );
+        let layout = leaderboard_view::header(ui, width, height, &self.info.name, source, self.ldb_mode, rt, &mut self.ldb_controls);
+        if local {
+            self.replay_manage_btn
+                .render_text(ui, Rect::new(0.035, layout.metric_y, (width - 0.09) / 3., 0.055), rt, "导入 / 管理回放", 0.34, false);
+            self.replay_filter_btn.render_text(
+                ui,
+                Rect::new(0.045 + (width - 0.09) / 3., layout.metric_y, (width - 0.09) / 3., 0.055),
+                rt,
+                ["全部", "自己", "导入"][self.replay_filter as usize],
+                0.34,
+                false,
+            );
+            let rule_label = self
+                .replay_rule
+                .as_ref()
+                .and_then(|key| self.replay_rules.iter().find(|(k, _)| k == key))
+                .map_or("全部规则", |(_, label)| label.as_str());
+            self.replay_rules_btn.render_text(
+                ui,
+                Rect::new(0.055 + 2. * (width - 0.09) / 3., layout.metric_y, (width - 0.09) / 3., 0.055),
+                rt,
+                rule_label,
+                0.30,
+                self.replay_rule.is_some(),
+            );
+            leaderboard_view::note(ui, width, layout.ranks_y, &tl!("ldb-local-count", "count" => self.ldb_local.len().to_string()));
+        } else {
+            leaderboard_view::rank_lines(
+                ui,
+                Rect::new(0.035, layout.ranks_y, width - 0.07, 0.135),
+                &tl!("ldb-my-ranks"),
+                &Self::ldb_rank_text(self.ldb_official_rank),
+                &Self::ldb_rank_text(self.ldb_pro_rank),
+            );
+        }
+        let pro_pending = self.ldb_pro_task.is_some();
+        let official_pending = self.ldb_official_task.is_some();
+        let pending = match self.ldb_source {
+            BoardSource::Pro => pro_pending,
+            BoardSource::Mixed => pro_pending || official_pending,
+            BoardSource::Local => false,
+        };
+        let note = if local {
+            tl!("ldb-local-hint")
+        } else if get_data().config.offline_mode {
+            tl!("ldb-offline-hint")
+        } else if self.ldb_mode == 2 {
+            tl!("ldb-accuracy-hint")
+        } else if self.ldb_source == BoardSource::Mixed && (self.ldb_pro_failed || self.ldb_official_failed) {
+            tl!("ldb-partial-hint")
+        } else if pending {
+            tl!("ldb-loading")
+        } else if self.ldb_source == BoardSource::Mixed {
+            tl!("ldb-mixed-hint")
+        } else {
+            tl!("ldb-pro-hint")
+        };
+        leaderboard_view::note(ui, width, layout.note_y, &note);
+        let list_height = (height - layout.list_y - 0.02).max(0.12);
+        let list_width = width - 0.06;
+        self.ldb_scroll.size((list_width, list_height));
+        let off = self.ldb_scroll.y_scroller.offset;
+        ui.scope(|ui| {
+            ui.dx(0.03);
+            ui.dy(layout.list_y);
+            let empty = if local { self.ldb_local.is_empty() } else { self.ldb.is_empty() };
+            if empty {
+                let message = if local {
+                    tl!("ldb-local-empty")
+                } else if pending {
+                    tl!("ldb-loading")
+                } else if get_data().config.offline_mode {
+                    tl!("ldb-offline-hint")
+                } else if self.ldb_source == BoardSource::Pro && self.ldb_account.is_none() {
+                    tl!("ldb-sign-in-hint")
+                } else if (self.ldb_source == BoardSource::Pro && self.ldb_pro_failed)
+                    || (self.ldb_source == BoardSource::Mixed && (self.ldb_official_failed || self.ldb_pro_failed))
+                {
+                    tl!("ldb-load-failed")
+                } else {
+                    tl!("ldb-empty")
+                };
+                // Keep a valid scroll hit area even for empty or failed boards, so pull-to-refresh works.
+                self.ldb_scroll.render(ui, |ui| {
+                    render_release_to_refresh(ui, list_width / 2., off);
+                    leaderboard_view::empty(ui, list_width, list_height, &message, pending, rt);
+                    (list_width, list_height)
+                });
+                return;
+            }
+            let me = self.ldb_account;
+            self.ldb_scroll.render(ui, |ui| {
+                render_release_to_refresh(ui, list_width / 2., off);
+                let row_height = layout.row_height;
+                let mut y = 0.;
+                self.ldb_fader.reset();
+                self.ldb_fader.for_sub(|fader| {
+                    if local {
+                        for (rec, btn) in &mut self.ldb_local {
+                            if y + row_height < off || y > off + list_height {
+                                *btn = RectButton::new();
+                            } else {
+                                let (name, color) = me
+                                    .and_then(UserManager::name_and_color)
+                                    .unwrap_or_else(|| (tl!("guest").into_owned(), WHITE));
+                                fader.render(ui, rt, |ui| {
+                                    leaderboard_view::row(
+                                        ui,
+                                        list_width,
+                                        row_height,
+                                        rt,
+                                        leaderboard_view::Row {
+                                            rank: None,
+                                            name: rec.replay_player.clone().unwrap_or_else(|| {
+                                                if rec.replay_imported {
+                                                    "未记录".into()
+                                                } else {
+                                                    name
+                                                }
+                                            }),
+                                            name_color: if rec.replay_imported { WHITE } else { color },
+                                            avatar: if rec.replay_imported {
+                                                Err(self.icons.user.clone())
+                                            } else {
+                                                me.map_or_else(|| Err(self.icons.user.clone()), |id| UserManager::opt_avatar(id, &self.icons.user))
+                                            },
+                                            metric: if rec.replay_result_unknown {
+                                                "成绩未记录".into()
+                                            } else {
+                                                format!("{:07}", rec.score)
+                                            },
+                                            detail: format!(
+                                                "{} · {} · {} · {}",
+                                                rec.replay_mode.as_deref().unwrap_or("规则未记录"),
+                                                rec.replay_speed.map_or("速度未记录".into(), |s| format!("{s:.2}×")),
+                                                if rec.replay_result_unknown {
+                                                    "成绩未记录".into()
+                                                } else {
+                                                    format!("{:.2}%", rec.accuracy * 100.)
+                                                },
+                                                if rec.time > 0 { rec.time_text() } else { "时间未记录".into() }
+                                            ),
+                                            source: if rec.replay_imported {
+                                                "导入回放".into()
+                                            } else {
+                                                tl!("ldb-local").into_owned()
+                                            },
+                                            pro: false,
+                                            me: !rec.replay_imported,
+                                            btn,
+                                        },
+                                    )
+                                });
+                            }
+                            ui.dy(row_height);
+                            y += row_height;
+                        }
+                    } else {
+                        for item in &mut self.ldb {
+                            if y + row_height < off || y > off + list_height {
+                                item.btn = RectButton::new();
+                            } else {
+                                let rec = &item.inner;
+                                let (name, color) =
+                                    UserManager::name_and_color(rec.player.id).unwrap_or_else(|| (format!("ID {}", rec.player.id), WHITE));
+                                let metric = match self.ldb_mode {
+                                    1 => format!("{:07}", rec.std_score.unwrap_or(0.) as i64),
+                                    2 => format!("{:.2}%", rec.accuracy * 100.),
+                                    _ => format!("{:07}", rec.score),
+                                };
+                                let detail = match self.ldb_mode {
+                                    1 => format!("{:.2}ms · {:.2}%", rec.std.unwrap_or(0.) * 1000., rec.accuracy * 100.),
+                                    2 => format!("{:07}", rec.score),
+                                    _ => format!("{:.2}%{}", rec.accuracy * 100., if rec.full_combo { " · FC" } else { "" }),
+                                };
+                                let pro = item.origin == Origin::Pro;
+                                fader.render(ui, rt, |ui| {
+                                    leaderboard_view::row(
+                                        ui,
+                                        list_width,
+                                        row_height,
+                                        rt,
+                                        leaderboard_view::Row {
+                                            rank: item.rank,
+                                            name,
+                                            name_color: color,
+                                            avatar: UserManager::opt_avatar(rec.player.id, &self.icons.user),
+                                            metric,
+                                            detail,
+                                            source: if pro { tl!("ldb-pro-server") } else { tl!("ldb-official-server") }.into_owned(),
+                                            pro,
+                                            me: me == Some(rec.player.id),
+                                            btn: &mut item.btn,
+                                        },
+                                    )
+                                });
+                            }
+                            ui.dy(row_height);
+                            y += row_height;
+                        }
+                    }
+                });
+                (list_width, y)
+            });
+        });
     }
 
     fn side_info(&mut self, ui: &mut Ui, rt: f32) {
@@ -1391,8 +1687,13 @@ impl SongScene {
             item(tl!("info-charter"), self.info.charter.as_str().into());
             item(tl!("info-difficulty"), format!("{} ({:.1})", self.info.level, self.info.difficulty).into());
             item(tl!("info-desc"), self.info.intro.as_str().into());
+            if let Some((average, count)) = self.pro_rating_average {
+                item(format!("{} (Pro)", tl!("info-rating")).into(), format!("{:.2} / 5.00 ({count})", average / 2.).into());
+            }
             if let Some(entity) = &self.entity {
-                item(tl!("info-rating"), entity.rating.map_or(Cow::Borrowed("NaN"), |r| format!("{:.2} / 5.00", r * 5.).into()));
+                if let Some(rating) = entity.rating {
+                    item(format!("{} (Phira)", tl!("info-rating")).into(), format!("{:.2} / 5.00", rating * 5.).into());
+                }
                 item(
                     tl!("info-type"),
                     format!(
@@ -1433,7 +1734,6 @@ impl SongScene {
             }
             dy!(ui.text(tl!("mods")).size(0.9).draw_using(&BOLD_FONT).h + 0.02);
             let rh = ITEM_HEIGHT * 3. / 5.;
-            let rr = Rect::new(width - 0.24, (ITEM_HEIGHT - rh) / 2., 0.2, rh);
             let mut index = 0;
             let mut item = |title: Cow<'_, str>, subtitle: Option<Cow<'_, str>>, flag: Mods| {
                 const TITLE_SIZE: f32 = 0.6;
@@ -1441,29 +1741,44 @@ impl SongScene {
                 const LEFT: f32 = 0.03;
                 const PAD: f32 = 0.01;
                 const SUB_MAX_WIDTH: f32 = 0.46;
+                let mut row_height = ITEM_HEIGHT;
                 if let Some(subtitle) = subtitle {
-                    let r1 = ui.text(Cow::clone(&title)).size(TITLE_SIZE).measure();
+                    let r1 = ui
+                        .text(Cow::clone(&title))
+                        .no_baseline()
+                        .size(TITLE_SIZE)
+                        .max_width(SUB_MAX_WIDTH)
+                        .measure();
                     let r2 = ui
                         .text(Cow::clone(&subtitle))
                         .size(SUBTITLE_SIZE)
                         .max_width(SUB_MAX_WIDTH)
+                        .multiline()
                         .no_baseline()
                         .measure();
                     let h = r1.h + PAD + r2.h;
+                    row_height = row_height.max(h + 0.04);
                     ui.text(subtitle)
-                        .pos(LEFT, (ITEM_HEIGHT + h) / 2. - r2.h)
+                        .pos(LEFT, (row_height + h) / 2. - r2.h)
                         .size(SUBTITLE_SIZE)
                         .max_width(SUB_MAX_WIDTH)
                         .multiline()
+                        .no_baseline()
                         .color(semi_white(0.6))
                         .draw();
-                    ui.text(title).pos(LEFT, (ITEM_HEIGHT - h) / 2.).no_baseline().size(TITLE_SIZE).draw();
+                    ui.text(title)
+                        .pos(LEFT, (row_height - h) / 2.)
+                        .no_baseline()
+                        .size(TITLE_SIZE)
+                        .max_width(SUB_MAX_WIDTH)
+                        .draw();
                 } else {
                     ui.text(title)
                         .pos(LEFT, ITEM_HEIGHT / 2.)
                         .anchor(0., 0.5)
                         .no_baseline()
                         .size(TITLE_SIZE)
+                        .max_width(SUB_MAX_WIDTH)
                         .draw();
                 }
                 if self.mod_btns.len() <= index {
@@ -1472,7 +1787,11 @@ impl SongScene {
                 let (btn, clicked) = &mut self.mod_btns[index];
                 if *clicked {
                     *clicked = false;
-                    self.mods.toggle_mod(flag);
+                    if flag == Mods::NOTE_BEHAVIOR {
+                        self.mods.cycle_note_behavior();
+                    } else {
+                        self.mods.toggle_mod(flag);
+                    }
                     // Phira Pro Flash（轻量版）：开启「自动游玩」后本局成绩不可上传
                     // （自动游玩属于 UNRATED），并把所有会影响上传的设置恢复成官方默认。
                     #[cfg(flash)]
@@ -1484,12 +1803,25 @@ impl SongScene {
                         }
                     }
                 }
-                let on = self.mods.contains(flag);
+                let on = self.mods.intersects(flag);
+                let rr = Rect::new(width - 0.24, (row_height - rh) / 2., 0.2, rh);
                 let oh = rr.h;
                 btn.build(ui, rt, rr, |ui, path| {
                     let ct = rr.center();
                     ui.fill_path(&path, if on { WHITE } else { ui.background() });
-                    ui.text(if on { ttl!("switch-on") } else { ttl!("switch-off") })
+                    let label = if flag == Mods::NOTE_BEHAVIOR {
+                        match self.mods.note_behavior() {
+                            prpr::practice::NoteBehavior::Original => tl!("mods-note-original"),
+                            prpr::practice::NoteBehavior::Tap => "Tap".into(),
+                            prpr::practice::NoteBehavior::Drag => "Drag".into(),
+                            prpr::practice::NoteBehavior::Flick => "Flick".into(),
+                        }
+                    } else if on {
+                        ttl!("switch-on")
+                    } else {
+                        ttl!("switch-off")
+                    };
+                    ui.text(label)
                         .pos(ct.x, ct.y)
                         .anchor(0.5, 0.5)
                         .no_baseline()
@@ -1498,26 +1830,46 @@ impl SongScene {
                         .color(if on { Color::new(0.3, 0.3, 0.3, 1.) } else { WHITE })
                         .draw();
                 });
-                dy!(ITEM_HEIGHT);
+                dy!(row_height);
                 index += 1;
             };
-            item(tl!("mods-autoplay"), Some(tl!("mods-autoplay-sub")), Mods::AUTOPLAY);
-            item(tl!("mods-flip-x"), Some(tl!("mods-flip-x-sub")), Mods::FLIP_X);
-            item(tl!("mods-fade-in"), Some(tl!("mods-fade-in-sub")), Mods::FADE_IN);
-            item(tl!("mods-fade-out"), Some(tl!("mods-fade-out-sub")), Mods::FADE_OUT);
-            item(tl!("mods-nightcore"), Some(tl!("mods-nightcore-sub")), Mods::NIGHTCORE);
-            item(tl!("mods-rainbow"), Some(tl!("mods-rainbow-sub")), Mods::RAINBOW);
-            item(tl!("mods-instant-death-ap"), Some(tl!("mods-instant-death-ap-sub")), Mods::INSTANT_DEATH_AP);
-            item(tl!("mods-instant-death-fc"), Some(tl!("mods-instant-death-fc-sub")), Mods::INSTANT_DEATH_FC);
-            // Phira Pro Flash（轻量版）：**所有改判 / 降难度 Mod 一律不提供**
-            // （严格判定会改判定窗口，全屏判定改判定范围，无失败 / 去连击分改判定与计分规则）。
-            if !cfg!(flash) {
-                item(tl!("mods-strict-judge"), Some(tl!("mods-strict-judge-sub")), Mods::STRICT_JUDGE);
-                item(tl!("mods-fullscreen-judge"), Some(tl!("mods-fullscreen-judge-sub")), Mods::FULLSCREEN_JUDGE);
-                item(tl!("mods-no-fail"), Some(tl!("mods-no-fail-sub")), Mods::NO_FAIL);
-                item(tl!("mods-no-combo-score"), Some(tl!("mods-no-combo-score-sub")), Mods::NO_COMBO_SCORE);
+            if self.selection_only_detail {
+                item(tl!("mods-flip-x"), Some(tl!("mods-flip-x-sub")), Mods::FLIP_X);
+                item(tl!("mods-fade-in"), Some(tl!("mods-fade-in-sub")), Mods::FADE_IN);
+                item(tl!("mods-fade-out"), Some(tl!("mods-fade-out-sub")), Mods::FADE_OUT);
+                item(tl!("mods-rainbow"), Some(tl!("mods-rainbow-sub")), Mods::RAINBOW);
+            } else {
+                item(tl!("mods-autoplay"), Some(tl!("mods-autoplay-sub")), Mods::AUTOPLAY);
+                item(tl!("mods-perfect-sound"), Some(tl!("mods-perfect-sound-sub")), Mods::PERFECT_SOUND);
+                item(tl!("mods-flip-x"), Some(tl!("mods-flip-x-sub")), Mods::FLIP_X);
+                item(tl!("mods-fade-in"), Some(tl!("mods-fade-in-sub")), Mods::FADE_IN);
+                item(tl!("mods-fade-out"), Some(tl!("mods-fade-out-sub")), Mods::FADE_OUT);
+                item(tl!("mods-nightcore"), Some(tl!("mods-nightcore-sub")), Mods::NIGHTCORE);
+                item(tl!("mods-rainbow"), Some(tl!("mods-rainbow-sub")), Mods::RAINBOW);
+                item(tl!("mods-instant-death-ap"), Some(tl!("mods-instant-death-ap-sub")), Mods::INSTANT_DEATH_AP);
+                item(tl!("mods-instant-death-fc"), Some(tl!("mods-instant-death-fc-sub")), Mods::INSTANT_DEATH_FC);
+                // Phira Pro Flash（轻量版）：**所有改判 / 降难度 Mod 一律不提供**
+                // （严格判定会改判定窗口，全屏判定改判定范围，无失败 / 去连击分改判定与计分规则）。
+                if !cfg!(flash) {
+                    item(
+                        tl!("mods-strict-judge"),
+                        Some(if get_data().config.mods.contains(Mods::STRICT_JUDGE) {
+                            tl!("mods-strict-global-on")
+                        } else {
+                            tl!("mods-strict-judge-sub")
+                        }),
+                        Mods::STRICT_JUDGE,
+                    );
+                    item(tl!("mods-fullscreen-judge"), Some(tl!("mods-fullscreen-judge-sub")), Mods::FULLSCREEN_JUDGE);
+                    item(tl!("mods-milthm"), Some(tl!("mods-milthm-sub")), Mods::MILTHM);
+                    item(tl!("mods-no-fail"), Some(tl!("mods-no-fail-sub")), Mods::NO_FAIL);
+                    item(tl!("mods-no-combo-score"), Some(tl!("mods-no-combo-score-sub")), Mods::NO_COMBO_SCORE);
+                }
+                item(tl!("mods-no-shader"), Some(tl!("mods-no-shader-sub")), Mods::NO_SHADER);
+                if !cfg!(flash) {
+                    item(tl!("mods-note-behavior"), Some(tl!("mods-note-behavior-sub")), Mods::NOTE_BEHAVIOR);
+                }
             }
-            item(tl!("mods-no-shader"), Some(tl!("mods-no-shader-sub")), Mods::NO_SHADER);
             (width, h + 0.2)
         });
     }
@@ -1639,6 +1991,9 @@ impl SongScene {
         self.info = info.into();
         self.illu = illu;
         self.update_chart_info()?;
+        self.ppsr_analysis_task = None;
+        self.ppsr_analysis_started = false;
+        self.start_ppsr_analysis();
 
         Ok(())
     }
@@ -1701,7 +2056,7 @@ impl Scene for SongScene {
             Err(res) => res,
             Ok(rec) => {
                 self.fade_start = tm.now() as f32 + fade_in_time().unwrap_or_default();
-                if self.my_rate_score == Some(0) && thread_rng().gen_ratio(2, 5) {
+                if get_data().me.is_some() && self.my_rate_score == Some(0) && thread_rng().gen_ratio(2, 5) {
                     self.rate_dialog.enter(tm.real_time() as _);
                 }
                 if let Some(record) = &mut self.record {
@@ -1774,7 +2129,43 @@ impl Scene for SongScene {
             self.first_in = false;
             tm.seek_to(-fade_in_time().unwrap_or_default() as _);
             self.load_ldb();
+        } else if self
+            .local_path
+            .as_ref()
+            .is_some_and(|path| !path.starts_with(':') && get_data().find_chart_by_path(path).is_none())
+        {
+            // A nested song scene may have deleted this chart while we were covered.
+            self.local_path = None;
+            if let Some(preview) = &mut self.preview {
+                preview.pause()?;
+            }
+            self.preview = None;
+            self.illu.task = None;
+            self.preview_task = self.info.id.map(|id| Task::new(preview::load_remote(id)));
+            self.record = None;
+            self.fetch_best_task = if get_data().me.is_some() {
+                self.info.id.map(|id| Task::new(Client::best_record(id)))
+            } else {
+                None
+            };
+            self.mods = Mods::default();
+            self.mod_btns.clear();
+            self.info_edit = None;
+            if matches!(self.side_content, SideContent::Edit | SideContent::Mods) {
+                self.side_enter_time = f32::INFINITY;
+            }
+            self.should_update.store(false, Ordering::Relaxed);
+            if let Some(entity) = &self.entity {
+                self.info = entity.to_info();
+            } else if self.load_task.is_none() && !get_data().config.offline_mode {
+                // The entity was never loaded (the first fetch failed, or the
+                // scene was opened in offline mode). Fetch it again so the
+                // chart can be re-downloaded instead of leaving the play
+                // button stuck on "still-loading" forever.
+                self.load_task = self.info.id.map(|id| Task::new(async move { Ptr::new(id).fetch_opt().await }));
+            }
         }
+        self.start_ppsr_analysis();
         if let Some(music) = &mut self.preview {
             music.seek_to(0.)?;
             music.play()?;
@@ -1823,6 +2214,14 @@ impl Scene for SongScene {
             self.fav_menu.touch(touch, t);
             return Ok(true);
         }
+        if self.ppsr_panel.touch(touch) {
+            return Ok(true);
+        }
+        if self.ppsr_toggle.touch(touch, t) {
+            self.ppsr_collapsed = !self.ppsr_collapsed;
+            button_hit();
+            return Ok(true);
+        }
         if self.side_enter_time.is_finite() {
             if self.side_enter_time > 0. && tm.real_time() as f32 > self.side_enter_time + edit_transit().unwrap_or_default() {
                 if touch.position.x < 1. - self.side_content.width() && touch.phase == TouchPhase::Started && self.save_task.is_none() {
@@ -1849,75 +2248,100 @@ impl Scene for SongScene {
                         }
                     }
                     SideContent::Leaderboard => {
-                        // 模式切换：本地 / 分数 / 无暇 / 准度
-                        let switch = |this: &mut Self, mode: u8| {
-                            if this.ldb_mode == mode {
-                                return;
-                            }
-                            this.ldb_mode = mode;
-                            this.ldb_scroll.y_scroller.offset = 0.;
-                            if mode != 3 {
-                                this.ldb = None;
-                                this.load_ldb();
-                            }
-                        };
-                        if self.ldb_btn_local.touch(touch, rt) {
-                            switch(self, 3);
-                            return Ok(true);
-                        }
-                        if self.ldb_btn_score.touch(touch, rt) {
-                            switch(self, 0);
-                            return Ok(true);
-                        }
-                        if self.ldb_btn_std.touch(touch, rt) {
-                            switch(self, 1);
-                            return Ok(true);
-                        }
-                        if self.ldb_btn_acc.touch(touch, rt) {
-                            switch(self, 2);
-                            return Ok(true);
-                        }
-                        if self.ldb_scroll.touch(touch, t) {
-                            return Ok(true);
-                        }
-                        if self.ldb_mode == 3 {
-                            // 本地记录：点开任意一条 → 成绩详情页。
-                            // 松手（Ended）命中或按下（Started）瞬间命中都触发，规避输入相位差异；
-                            // 若点击落在本地榜区域却未命中任何行，弹提示以便定位。
-                            let mut matched = false;
-                            for (rec, btn) in &mut self.ldb_local {
-                                if btn.touch(touch) {
-                                    matched = true;
-                                    button_hit();
-                                    self.sf.goto(t, RecordDetailScene::new(rec.clone(), self.rank_icons.clone()));
-                                    break;
-                                }
-                            }
-                            if !matched && matches!(touch.phase, TouchPhase::Started) {
-                                for (rec, btn) in &mut self.ldb_local {
-                                    if btn.touching() {
-                                        matched = true;
-                                        button_hit();
-                                        self.sf.goto(t, RecordDetailScene::new(rec.clone(), self.rank_icons.clone()));
-                                        break;
+                        if let Some(action) = self.ldb_controls.touch(touch, rt) {
+                            match action {
+                                leaderboard_view::Action::Source(index) => {
+                                    let source = match index {
+                                        0 => BoardSource::Pro,
+                                        1 => BoardSource::Mixed,
+                                        _ => BoardSource::Local,
+                                    };
+                                    if self.ldb_source != source {
+                                        self.ldb_source = source;
+                                        self.ldb_scroll.y_scroller.reset();
+                                        self.rebuild_online_ldb();
+                                        self.ldb_fader.sub(rt);
                                     }
                                 }
+                                leaderboard_view::Action::Metric(mode) => {
+                                    if self.ldb_source != BoardSource::Local && self.ldb_mode != mode {
+                                        self.ldb_mode = mode;
+                                        self.ldb_scroll.y_scroller.reset();
+                                        self.load_ldb();
+                                    }
+                                }
+                                leaderboard_view::Action::Refresh => {
+                                    if self.ldb_source == BoardSource::Local {
+                                        self.ldb_local_revision = u64::MAX;
+                                    } else {
+                                        if let Some(id) = self.info.id {
+                                            leaderboard::invalidate(id);
+                                        }
+                                        self.load_ldb();
+                                    }
+                                    self.ldb_scroll.y_scroller.reset();
+                                }
                             }
-                            if !matched && touch.phase == TouchPhase::Ended && touch.position.x > 0.06 {
-                                // 点在排行榜面板内但没有命中任何行：说明命中区没有生效，给出行数提示。
-                                show_message(tl!("ldb-local-no-hit", "count" => self.ldb_local.len().to_string()))
-                                    .duration(2.)
-                                    .ok();
-                            }
-                            if matched {
+                            return Ok(true);
+                        }
+                        if self.ldb_source == BoardSource::Local {
+                            if self.replay_manage_btn.touch(touch, t) {
+                                let key = crate::replay::key_for(self.info.id, self.local_path.as_deref());
+                                self.sf.goto(t, crate::page::replays::ReplayManager::new(Some(key), true));
                                 return Ok(true);
                             }
-                        } else if let Some((_, ldb)) = &mut self.ldb {
-                            for item in ldb {
+                            if self.replay_rules_btn.touch(touch, t) {
+                                self.replay_rule = match &self.replay_rule {
+                                    None => self.replay_rules.first().map(|(key, _)| key.clone()),
+                                    Some(key) => self
+                                        .replay_rules
+                                        .iter()
+                                        .position(|(k, _)| k == key)
+                                        .and_then(|i| self.replay_rules.get(i + 1))
+                                        .map(|(key, _)| key.clone()),
+                                };
+                                self.ldb_local_revision = u64::MAX;
+                                return Ok(true);
+                            }
+                            if self.replay_filter_btn.touch(touch, t) {
+                                self.replay_filter = (self.replay_filter + 1) % 3;
+                                self.ldb_local_revision = u64::MAX;
+                                return Ok(true);
+                            }
+                        }
+                        if self.ldb_scroll.touch(touch, t) {
+                            for item in &mut self.ldb {
+                                item.btn.cancel();
+                            }
+                            for (_, btn) in &mut self.ldb_local {
+                                btn.cancel();
+                            }
+                            return Ok(true);
+                        }
+                        // A partially clipped row must not receive taps on the fixed header.
+                        if !self.ldb_scroll.contains(touch) {
+                            for item in &mut self.ldb {
+                                item.btn.cancel();
+                            }
+                            for (_, btn) in &mut self.ldb_local {
+                                btn.cancel();
+                            }
+                            return Ok(true);
+                        }
+                        if self.ldb_source == BoardSource::Local {
+                            for (rec, btn) in &mut self.ldb_local {
+                                if btn.touch(touch) {
+                                    button_hit();
+                                    self.sf.goto(t, RecordDetailScene::new(rec.clone(), self.rank_icons.clone()));
+                                    return Ok(true);
+                                }
+                            }
+                        } else {
+                            for item in &mut self.ldb {
                                 if item.btn.touch(touch) {
                                     button_hit();
                                     self.sf
-                                        .goto(t, ProfileScene::new(item.inner.player.id, self.icons.user.clone(), self.rank_icons.clone()));
+                                        .goto(t, ProfileScene::new(item.inner.player.id, self.icons.clone(), self.rank_icons.clone()));
                                     return Ok(true);
                                 }
                             }
@@ -1929,16 +2353,14 @@ impl Scene for SongScene {
                         }
                         if self.uploader_btn.touch(touch) {
                             button_hit();
-                            self.sf.goto(
-                                t,
-                                ProfileScene::new(self.info.uploader.as_ref().unwrap().id, self.icons.user.clone(), self.rank_icons.clone()),
-                            );
+                            self.sf
+                                .goto(t, ProfileScene::new(self.info.uploader.as_ref().unwrap().id, self.icons.clone(), self.rank_icons.clone()));
                             return Ok(true);
                         }
                         for (id, (_, btn)) in &mut self.collaborators {
                             if btn.touch(touch) {
                                 button_hit();
-                                self.sf.goto(t, ProfileScene::new(*id, self.icons.user.clone(), self.rank_icons.clone()));
+                                self.sf.goto(t, ProfileScene::new(*id, self.icons.clone(), self.rank_icons.clone()));
                                 return Ok(true);
                             }
                         }
@@ -1968,7 +2390,16 @@ impl Scene for SongScene {
             self.next_scene = Some(NextScene::PopWithResult(Box::new(false)));
             return Ok(true);
         }
+        if let Some(pack) = &mut self.pack_view {
+            if pack.view.touch(touch, t, tm.real_time() as _)? {
+                return Ok(true);
+            }
+        }
         if self.scene_task.is_none() && self.next_scene.is_none() && self.play_btn.touch(touch, t) {
+            if self.selection_only_detail {
+                show_message("请返回选谱列表选择谱面").warn();
+                return Ok(true);
+            }
             if self.local_path.is_some() {
                 self.launch(GameMode::Normal, false)?;
             } else {
@@ -2015,7 +2446,7 @@ impl Scene for SongScene {
                 return Ok(true);
             }
         }
-        if self.info.id.is_some() && self.ldb_btn.touch(touch) {
+        if self.ldb_btn.touch(touch) {
             button_hit();
             self.side_content = SideContent::Leaderboard;
             self.side_enter_time = tm.real_time() as _;
@@ -2038,9 +2469,23 @@ impl Scene for SongScene {
     }
 
     fn update(&mut self, tm: &mut TimeManager) -> Result<()> {
+        self.update_pack(tm)?;
         let t = tm.now() as f32;
         self.menu.update(t);
         self.fav_menu.update(t);
+        let ppsr_result = self.ppsr_analysis_task.as_mut().and_then(|task| poll_future(task.as_mut()));
+        if let Some(result) = ppsr_result {
+            self.ppsr_analysis_task = None;
+            match result {
+                Ok(output) => {
+                    crate::plugins::publish_selected(output);
+                }
+                Err(err) => {
+                    warn!(?err, "failed to analyze selected chart with plugins");
+                    show_error(err.context("谱面插件分析失败"));
+                }
+            }
+        }
         if self.fav_btn.update_long_touch(t, &mut self.fav_long_touch) {
             button_hit();
             let options = self.get_fav_menu_options();
@@ -2073,19 +2518,10 @@ impl Scene for SongScene {
                 }));
             }
         }
-        if self.rate_dialog.confirmed.take() == Some(true) {
+        if self.rate_dialog.confirmed.take() == Some(true) && self.rate_task.is_none() {
             if let Some(id) = self.info.id {
                 let score = self.rate_dialog.rate.score;
-                self.rate_task = Some(Task::new(async move {
-                    recv_raw(Client::post(
-                        format!("/chart/{id}/rate"),
-                        &json!({
-                            "score": score,
-                        }),
-                    ))
-                    .await?;
-                    Ok(())
-                }));
+                self.rate_task = Some(Task::new(crate::client::pro_rate_chart(id, score)));
             }
         }
         if self.side_enter_time < 0. && -tm.real_time() as f32 + edit_transit().unwrap_or_default() < self.side_enter_time {
@@ -2124,16 +2560,8 @@ impl Scene for SongScene {
                     Ok(chart) => {
                         if let Some(chart) = chart {
                             self.entity = Some(chart.as_ref().clone());
-                            if self
-                                .info
-                                .updated
-                                .map_or(chart.updated != chart.created, |local_updated| local_updated != chart.updated)
-                                && self.local_path.is_some()
-                            {
-                                let chart_updated = self
-                                    .info
-                                    .chart_updated
-                                    .map_or(chart.chart_updated != chart.created, |local_updated| local_updated != chart.chart_updated);
+                            let (metadata_updated, chart_updated) = chart_updates(&self.info, &chart);
+                            if (metadata_updated || chart_updated) && self.local_path.is_some() {
                                 confirm_dialog(
                                     tl!("need-update"),
                                     if chart_updated {
@@ -2230,6 +2658,7 @@ impl Scene for SongScene {
                     confirm_delete(self.should_delete.clone());
                 }
                 "rate" => {
+                    self.rate_dialog.rate.score = self.my_rate_score.unwrap_or(0);
                     self.rate_dialog.enter(tm.real_time() as _);
                 }
                 "exercise" => {
@@ -2237,6 +2666,19 @@ impl Scene for SongScene {
                 }
                 "offset" => {
                     self.launch(GameMode::TweakOffset, false)?;
+                }
+                "pass-rate-edit" => {
+                    self.launch(GameMode::PassRate, false)?;
+                }
+                "pass-rate-export" => {
+                    let path = crate::pass_rate::path(self.local_path.as_deref().unwrap())?;
+                    if path.is_file() {
+                        if request_export(format!("{}.passrate", sanitize(&self.info.name))) {
+                            self.export_pass_rate = Some(path);
+                        }
+                    } else {
+                        show_message(tl!("pass-rate-no-layout")).warn();
+                    }
                 }
                 "unlock" => {
                     self.launch(GameMode::Normal, true)?;
@@ -2274,12 +2716,14 @@ impl Scene for SongScene {
                     request_input("stabilize-deny-reason", InputBox::new().mode(InputMode::Multiline));
                 }
                 "export" => {
+                    self.export_pass_rate = None;
                     request_export(format!("{}.zip", sanitize(&self.info.name)));
                 }
                 _ => {}
             }
         }
         if let Some(config) = take_export() {
+            let pass_rate = self.export_pass_rate.take();
             fn export_inner(path: String, output: File) -> Result<()> {
                 let charts = dir::charts()?;
                 compress_folder(Path::new(&format!("{charts}/{path}")), &mut BufWriter::new(output))?;
@@ -2292,7 +2736,14 @@ impl Scene for SongScene {
                     let path = self.local_path.clone().unwrap();
                     let (tx, rx) = mpsc::sync_channel(1);
                     std::thread::spawn(move || {
-                        let result = export_inner(path, config.file);
+                        let mut output = config.file;
+                        let result = match pass_rate {
+                            Some(path) => File::open(path)
+                                .and_then(|mut source| std::io::copy(&mut source, &mut output))
+                                .map(|_| ())
+                                .map_err(Into::into),
+                            None => export_inner(path, output),
+                        };
                         if result.is_err() {
                             if let Err(err) = (config.deleter)() {
                                 warn!("failed to delete export file: {:?}", err);
@@ -2322,7 +2773,16 @@ impl Scene for SongScene {
             }
         }
         if self.should_delete.fetch_and(false, Ordering::Relaxed) {
-            self.next_scene = Some(NextScene::PopWithResult(Box::new(true)));
+            if !self.delete_pack_chart(tm)? {
+                // SongScene owns `local_path`, so it deletes the chart itself:
+                // every entry point that can pop this scene (library, profile
+                // history, messages, deeplinks) then gets a real deletion instead
+                // of silently dropping the `true` result.
+                if let Some(path) = &self.local_path {
+                    delete_local_chart(path)?;
+                }
+                self.next_scene = Some(NextScene::PopWithResult(Box::new(true)));
+            }
         }
         if self.fav_menu.changed() {
             let selected = self.fav_menu.selected();
@@ -2441,17 +2901,18 @@ impl Scene for SongScene {
                 self.edit_scroll.update(t);
             }
             SideContent::Leaderboard => {
-                if self.ldb_mode != 3 {
+                if self.ldb_source != BoardSource::Local {
                     // 黑名单若在别处（比如玩家主页）被改动过，就把榜单重新拉一遍，
                     // 否则会一直显示已经加载好的旧列表。
                     if crate::blacklist::version() != self.ldb_bl_ver {
                         self.ldb_bl_ver = crate::blacklist::version();
-                        if self.ldb.is_some() {
-                            self.load_ldb();
-                        }
+                        self.rebuild_online_ldb();
                     }
                     if self.ldb_scroll.y_scroller.pulled {
-                        self.ldb_scroll.y_scroller.offset = 0.;
+                        self.ldb_scroll.y_scroller.reset();
+                        if let Some(id) = self.info.id {
+                            leaderboard::invalidate(id);
+                        }
                         self.load_ldb();
                     }
                 }
@@ -2572,31 +3033,58 @@ impl Scene for SongScene {
                 }
             }));
         }
-        if let Some(task) = &mut self.ldb_task {
-            if let Some(res) = task.take() {
-                match res {
-                    Err(err) => {
-                        show_error(err.context(tl!("ldb-load-failed")));
-                    }
-                    Ok(mut items) => {
-                        // 黑名单：只把名单内的玩家从榜单里剔掉，保留服务器返回的真实名次。
-                        // 注意：接口返回的是「前 15 名 + 自己」，若按过滤后的下标重新编号，
-                        // 自己那条的真实名次（如 2415）会被压成列表下标（如 16）。
-                        items.retain(|it| !crate::blacklist::contains(it.inner.player.id));
-                        let rank = get_data()
-                            .me
-                            .as_ref()
-                            .and_then(|me| items.iter().find(|it| it.inner.player.id == me.id).map(|it| it.rank));
-                        for item in &items {
-                            UserManager::request(item.inner.player.id);
-                        }
-                        self.ldb = Some((rank, items));
-                        self.ldb_bl_ver = crate::blacklist::version();
-                        self.ldb_fader.sub(tm.real_time() as _);
-                    }
+        if self.ldb_account != get_data().me.as_ref().map(|it| it.id) {
+            self.load_ldb();
+        }
+        let mut board_changed = false;
+        if let Some(res) = self.ldb_official_task.as_mut().and_then(|task| task.take()) {
+            self.ldb_official_task = None;
+            match res {
+                Ok(records) => {
+                    self.ldb_official = Some(records);
                 }
-                self.ldb_task = None;
+                Err(err) => {
+                    warn!(?err, "official leaderboard unavailable");
+                    self.ldb_official_failed = true;
+                }
             }
+            board_changed = true;
+        }
+        if let Some(res) = self.ldb_pro_task.as_mut().and_then(|task| task.take()) {
+            self.ldb_pro_task = None;
+            match res {
+                Ok(records) => self.ldb_pro = Some(records),
+                Err(err) => {
+                    warn!(?err, "Pro leaderboard unavailable");
+                    self.ldb_pro_failed = true;
+                }
+            }
+            board_changed = true;
+        }
+        if let Some(res) = self.ldb_official_rank_task.as_mut().and_then(|task| task.take()) {
+            self.ldb_official_rank_task = None;
+            self.ldb_official_rank = match res {
+                Ok(rank) => rank,
+                Err(err) => {
+                    warn!(?err, "official player rank unavailable");
+                    RankState::Unavailable
+                }
+            };
+        }
+        if let Some(res) = self.ldb_rank_task.as_mut().and_then(|task| task.take()) {
+            self.ldb_rank_task = None;
+            self.ldb_pro_rank = match res {
+                Ok(Some(rank)) => RankState::Ranked(rank),
+                Ok(None) => RankState::NoRecord,
+                Err(err) => {
+                    warn!(?err, "Pro player rank unavailable");
+                    RankState::Unavailable
+                }
+            };
+        }
+        if board_changed {
+            self.rebuild_online_ldb();
+            self.ldb_fader.sub(tm.real_time() as _);
         }
         if let Some((id, text)) = take_input() {
             match id.as_str() {
@@ -2752,9 +3240,17 @@ impl Scene for SongScene {
             if let Some(res) = task.take() {
                 match res {
                     Err(err) => {
-                        show_error(err.context(tl!("rate-failed")));
+                        if err.downcast_ref::<crate::client::ErrorCode>() == Some(&crate::client::ErrorCode::PRO_SCORE_REQUIRED) {
+                            show_message(tl!("rate-pro-score-required")).warn();
+                        } else {
+                            show_error(err.context(tl!("rate-failed")));
+                        }
                     }
-                    Ok(_) => {
+                    Ok(rating) => {
+                        self.my_rating_task = None;
+                        self.my_rate_score = Some(rating.score);
+                        self.rate_dialog.rate.score = rating.score;
+                        self.pro_rating_average = rating.average.map(|average| (average, rating.count));
                         show_message(tl!("rate-done")).ok();
                     }
                 }
@@ -2763,7 +3259,19 @@ impl Scene for SongScene {
             }
         }
         if self.should_update.fetch_and(false, Ordering::Relaxed) {
-            self.start_download()?;
+            if let (Some(local), Some(chart)) = (&self.local_path, &self.entity) {
+                let (metadata_updated, chart_updated) = chart_updates(&self.info, chart);
+                if chart_updated {
+                    self.start_download()?;
+                } else if metadata_updated {
+                    let path = Path::new(&dir::charts()?).join(local).join("info.yml");
+                    let mut info: ChartInfo = serde_yaml::from_reader(File::open(&path)?)?;
+                    apply_remote_metadata(&mut info, chart);
+                    crate::transfer::write_atomic(&path, serde_yaml::to_string(&info)?.as_bytes())?;
+                    self.info = info.into();
+                    self.update_chart_info()?;
+                }
+            }
         }
         if let Some(task) = &mut self.my_rating_task {
             if let Some(res) = task.take() {
@@ -2771,9 +3279,13 @@ impl Scene for SongScene {
                     Err(err) => {
                         warn!(?err, "failed to fetch my rating status");
                     }
-                    Ok(score) => {
-                        self.rate_dialog.rate.score = score;
-                        self.my_rate_score = Some(score);
+                    Ok(rating) => {
+                        // A slow GET must not replace a vote being edited.
+                        if !self.rate_dialog.showing() {
+                            self.rate_dialog.rate.score = rating.score;
+                        }
+                        self.my_rate_score = Some(rating.score);
+                        self.pro_rating_average = rating.average.map(|average| (average, rating.count));
                     }
                 }
                 self.my_rating_task = None;
@@ -2814,37 +3326,67 @@ impl Scene for SongScene {
         if self.tr_start.is_nan() && self.background.lock().unwrap().is_some() && !get_data().prefer_reduced_motion {
             self.tr_start = rt;
         }
-
+        self.sync_pack_card();
         Ok(())
     }
 
     fn render(&mut self, tm: &mut TimeManager, ui: &mut Ui) -> Result<()> {
         set_camera(&ui.camera());
         let t = tm.now() as f32;
-        ui.fill_rect(ui.screen_rect(), (*self.illu.texture.1, ui.screen_rect()));
+        if let Some(pack) = &self.pack_view {
+            if let Some(previous) = &pack.old_background {
+                ui.fill_rect(ui.screen_rect(), (**previous, ui.screen_rect()));
+                let fade = if get_data().prefer_reduced_motion {
+                    1.
+                } else {
+                    ((t - pack.background_time) / 0.35).clamp(0., 1.)
+                };
+                ui.alpha(fade, |ui| ui.fill_rect(ui.screen_rect(), (*pack.background, ui.screen_rect())));
+            } else {
+                ui.fill_rect(ui.screen_rect(), (*pack.background, ui.screen_rect()));
+            }
+        } else {
+            ui.fill_rect(ui.screen_rect(), (*self.illu.texture.1, ui.screen_rect()));
+        }
         ui.fill_rect(ui.screen_rect(), semi_black(0.55));
 
         let r = ui.back_rect();
         self.back_btn.set(ui, r);
         ui.fill_rect(r, (*self.icons.back, r, ScaleType::Fit));
+        let has_chart_actions = self.local_path.as_ref().is_none_or(|path| !path.starts_with(':'));
+        let toolbar_size = 0.08;
+        let toolbar_gap = 0.03;
+        let toolbar_right = 1. - 0.03;
+        let toolbar_slots = if has_chart_actions { 5. } else { 3. };
+        let toolbar_left = toolbar_right - toolbar_slots * toolbar_size - (toolbar_slots - 1.) * toolbar_gap;
+        let title_left = r.right() + 0.02;
+        let title_right = if self.pack_view.is_some() { 0.40 } else { toolbar_left - toolbar_gap };
 
         let alpha = fade_in_time().map_or(1., |tt| ((t - self.fade_start) / tt).clamp(-1., 0.) + 1.);
-        ui.alpha::<Result<()>>(alpha, |ui| {
+        ui.alpha::<Result<()>>(if self.pack_view.is_some() { 1. } else { alpha }, |ui| {
             let r = ui
-                .text(&self.info.name)
-                .max_width(0.57 - r.right())
+                .text(self.pack_view.as_ref().map_or(self.info.name.as_str(), |p| p.title.as_str()))
+                .max_width(title_right - title_left)
                 .size(1.2)
-                .pos(r.right() + 0.02, r.y)
+                .pos(title_left, r.y)
                 .draw();
-            ui.text(&self.info.composer)
-                .size(0.5)
-                .pos(r.x + 0.02, r.bottom() + 0.03)
-                .color(semi_white(0.8))
-                .draw();
+            if self.pack_view.is_none() {
+                ui.text(&self.info.composer)
+                    .size(0.5)
+                    .max_width(title_right - title_left)
+                    .pos(title_left, r.bottom() + 0.03)
+                    .color(semi_white(0.8))
+                    .draw();
+            }
+            if self.pack_view.is_some() {
+                self.render_pack_body(ui, t);
+            }
 
             // bottom bar
+            let pack_scale = if self.pack_view.is_some() { pack::scale(ui.top) } else { 1. };
             let s = 0.25;
-            let r = Rect::new(-0.94, ui.top - s - 0.06, s, s);
+            let s = if self.pack_view.is_some() { 0.20 * pack_scale } else { s };
+            let r = Rect::new(if self.pack_view.is_some() { 0.015 } else { -0.94 }, ui.top - s - 0.06, s, s);
             let icon = self.record.as_ref().map_or(0, |it| icon_index(it.score as _, it.full_combo));
             ui.fill_rect(r, (*self.rank_icons[icon], r, ScaleType::Fit));
             let score = self.record.as_ref().map(|it| it.score).unwrap_or_default();
@@ -2853,58 +3395,36 @@ impl Scene for SongScene {
                 .text(format!("{score:07}"))
                 .pos(r.right() + 0.01, r.center().y)
                 .anchor(0., 1.)
-                .size(1.2)
+                .size(if self.pack_view.is_some() { 0.95 * pack_scale } else { 1.2 })
                 .draw();
             ui.text(format!("{:.2}%", accuracy * 100.))
                 .pos(r.x, r.bottom() + 0.01)
                 .anchor(0., 0.)
-                .size(0.7)
+                .size(0.7 * pack_scale)
                 .color(semi_white(0.7))
                 .draw();
 
-            if self.info.id.is_some() {
-                let h = 0.09;
-                let mut r = Rect::new(r.x, r.y - h, h, h);
-                ui.fill_rect(r, (*self.icons.ldb, r, ScaleType::Fit));
-                if self.ldb_mode == 3 {
-                    // 本地记录榜：底栏不显示在线排名，改显示本机记录条数。
-                    let n = self.ldb_local.len();
-                    ui.text(if n > 0 { format!("×{n}") } else { tl!("ldb-no-rank").into_owned() })
-                        .pos(r.right() + 0.01, r.center().y)
-                        .anchor(0., 0.5)
-                        .no_baseline()
-                        .size(0.6)
-                        .draw();
-                } else if let Some((rank, _)) = &self.ldb {
-                    ui.text(if let Some(rank) = rank {
-                        format!("#{rank}")
-                    } else {
-                        tl!("ldb-no-rank").into_owned()
-                    })
-                    .pos(r.right() + 0.01, r.center().y)
-                    .anchor(0., 0.5)
+            if self.pack_view.is_some() {
+                self.ldb_btn.set(ui, Rect::new(0.015, ui.top - s - 0.06, 0.65, s + 0.01));
+            } else if self.info.id.is_some() {
+                let entry = Rect::new(r.x, r.y - 0.135, 0.41, 0.115);
+                leaderboard_view::rank_lines(ui, entry, "", &Self::ldb_rank_text(self.ldb_official_rank), &Self::ldb_rank_text(self.ldb_pro_rank));
+                self.ldb_btn.set(ui, entry);
+            } else {
+                let entry = Rect::new(r.x, r.y - 0.09, 0.3, 0.075);
+                ui.fill_path(&entry.rounded(0.012), semi_white(0.07));
+                ui.text(tl!("ldb-local-title"))
+                    .pos(entry.center().x, entry.center().y)
+                    .anchor(0.5, 0.5)
                     .no_baseline()
-                    .size(0.7)
+                    .size(0.42)
+                    .max_width(entry.w - 0.04)
                     .draw();
-                } else {
-                    ui.loading(
-                        r.right() + 0.04,
-                        r.center().y,
-                        t,
-                        WHITE,
-                        LoadingParams {
-                            radius: 0.027,
-                            width: 0.007,
-                            ..Default::default()
-                        },
-                    );
-                }
-                r.w += 0.13;
-                self.ldb_btn.set(ui, r);
+                self.ldb_btn.set(ui, entry);
             }
 
             // play button
-            let w = 0.26;
+            let w = if self.pack_view.is_some() { 0.20 * pack_scale } else { 0.26 };
             let pad = 0.08;
             let r = Rect::new(1. - pad - w, ui.top - pad - w, w, w);
             self.play_btn.render_shadow(ui, r, t, |ui, path| {
@@ -2926,9 +3446,9 @@ impl Scene for SongScene {
             });
 
             ui.scope(|ui| {
-                ui.dx(1. - 0.03);
+                ui.dx(toolbar_right);
                 ui.dy(-ui.top + 0.03);
-                let s = 0.08;
+                let s = toolbar_size;
                 let r = Rect::new(-s, 0., s, s);
                 let cc = semi_white(0.4);
                 ui.fill_rect(r, (*self.icons.menu, r, ScaleType::Fit, if self.menu_options.is_empty() { cc } else { WHITE }));
@@ -2941,12 +3461,12 @@ impl Scene for SongScene {
                     let h = self.menu_options.len().min(5) as f32 * 0.1;
                     self.menu.show(ui, t, Rect::new(r.x - d, r.bottom() + 0.02, r.w + d, h));
                 }
-                ui.dx(-r.w - 0.03);
+                ui.dx(-r.w - toolbar_gap);
                 ui.fill_rect(r, (*self.icons.info, r, ScaleType::Fit));
                 self.info_btn.set(ui, r);
-                ui.dx(-r.w - 0.03);
+                ui.dx(-r.w - toolbar_gap);
 
-                if self.local_path.as_ref().is_none_or(|it| !it.starts_with(':')) {
+                if has_chart_actions {
                     // 收藏按钮 || Favorites button
                     // TODO cache
                     let is_fav = if let Some(fav) = self.is_fav {
@@ -2968,11 +3488,11 @@ impl Scene for SongScene {
                         let h = self.fav_menu_options.len().min(5) as f32 * 0.1;
                         self.fav_menu.show(ui, t, Rect::new(r.x - d, r.bottom() + 0.02, r.w + d, h));
                     }
-                    ui.dx(-r.w - 0.03);
+                    ui.dx(-r.w - toolbar_gap);
 
                     ui.fill_rect(r, (*self.icons.edit, r, ScaleType::Fit, if self.local_path.is_some() { WHITE } else { cc }));
                     self.edit_btn.set(ui, r);
-                    ui.dx(-r.w - 0.03);
+                    ui.dx(-r.w - toolbar_gap);
                 }
                 ui.fill_rect(r, (*self.icons.r#mod, r, ScaleType::Fit, if self.local_path.is_some() { WHITE } else { cc }));
                 self.mod_btn.set(ui, r);
@@ -2987,14 +3507,17 @@ impl Scene for SongScene {
                 let p = edit_transit().map_or(1., |t| ((rt - self.side_enter_time.abs()) / t).min(1.));
                 let p = 1. - (1. - p).powi(3);
                 let p = if self.side_enter_time < 0. { 1. - p } else { p };
-                ui.fill_rect(ui.screen_rect(), semi_black(p * 0.6));
+                let leaderboard = matches!(self.side_content, SideContent::Leaderboard);
+                ui.fill_rect(ui.screen_rect(), semi_black(p * if leaderboard { 0.22 } else { 0.6 }));
                 let w = self.side_content.width();
                 let lf = f32::tween(&1.04, &(1. - w), p);
                 ui.scope(|ui| {
                     ui.dx(lf);
                     ui.dy(-ui.top);
-                    let r = Rect::new(-0.2, 0., 0.2 + w, ui.top * 2.);
-                    ui.fill_rect(r, (Color::default(), (r.x, r.y), Color::new(0., 0., 0., p * 0.7), (r.right(), r.y)));
+                    if !leaderboard {
+                        let r = Rect::new(-0.2, 0., 0.2 + w, ui.top * 2.);
+                        ui.fill_rect(r, (Color::default(), (r.x, r.y), Color::new(0., 0., 0., p * 0.7), (r.right(), r.y)));
+                    }
 
                     match self.side_content {
                         SideContent::Edit => self.side_chart_info(ui, rt),
@@ -3058,6 +3581,7 @@ impl Scene for SongScene {
             ui.fill_rect(r, semi_black(0.3));
         }
 
+        crate::plugins::render_plugin_difficulty_panel(ui, t, *self.illu.texture.0, self.ppsr_collapsed, &mut self.ppsr_toggle, &mut self.ppsr_panel);
         self.sf.render(ui, t);
 
         Ok(())

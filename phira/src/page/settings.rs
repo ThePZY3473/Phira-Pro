@@ -1,6 +1,18 @@
 prpr_l10n::tl_file!("settings");
+mod color;
+mod experience;
+mod judgement;
+mod performance;
+pub(crate) mod search;
+use color::{ColorAction, ColorPicker};
+use experience::ExperienceList;
+use judgement::JudgementPage;
+use performance::PerformanceList;
 
-use super::{BlacklistPage, HistoryPage, NextPage, OffsetPage, Page, SharedState, TransferPage};
+use super::{
+    export_pending, request_export, resolve_export, take_export, BlacklistPage, ExportConfig, HistoryPage, NextPage, OffsetPage, Page, SharedState,
+    TransferPage,
+};
 use crate::{
     dir, get_data, get_data_mut,
     popup::ChooseButton,
@@ -9,26 +21,33 @@ use crate::{
     sync_data,
     tabs::{Tabs, TitleFn},
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use bytesize::ByteSize;
 use inputbox::InputBox;
 use macroquad::prelude::*;
 use once_cell::sync::Lazy;
+use prpr::ui::Dialog;
 use prpr::{
+    config::{Config, HealthFailureEffect, LOG_STORAGE_LIMITS_MIB},
     core::BOLD_FONT,
     ext::{open_url, poll_future, semi_white, LocalTask, RectExt, SafeTexture},
+    log::{self, LogManager},
     scene::{request_input, return_input, show_error, show_message, take_input},
     task::Task,
-    ui::{DRectButton, RectButton, Scroll, Slider, Ui, PREFER_REDUCED_MOTION, UI_SFX_VOLUME},
+    ui::{DRectButton, Scroll, Slider, Ui, PREFER_REDUCED_MOTION, UI_SFX_VOLUME},
 };
-use prpr::ui::Dialog;
 use prpr_l10n::{LanguageIdentifier, LANG_IDENTS, LANG_NAMES};
 use reqwest::Url;
 use serde::Deserialize;
-use std::{borrow::Cow, fs, io, path::PathBuf, sync::atomic::Ordering};
+use std::{
+    borrow::Cow,
+    fs, io,
+    path::PathBuf,
+    sync::{atomic::Ordering, mpsc, Arc},
+};
 
 /// HUD 自定义：设置列表的行高（默认 0.15，可在编辑模式里调）。
-fn item_row_h() -> f32 {
+pub(super) fn item_row_h() -> f32 {
     crate::hud::param("settings", "row_h", 0.15).clamp(0.1, 0.3)
 }
 const INTERACT_WIDTH: f32 = 0.26;
@@ -42,10 +61,14 @@ const UI_PRESETS: [(u32, u32); 6] = [
     (0xf06292, 0x3a2833),
     (0xb0bec5, 0x263238),
 ];
-/// 调试触点可选颜色（0xRRGGBB）。点一次循环切到下一个。
-const TOUCH_POINT_COLORS: [u32; 8] = [
-    0xff3b30, 0x34c759, 0x0a84ff, 0xffd60a, 0xff2d55, 0x5ac8fa, 0xffffff, 0x8e8e93,
-];
+#[cfg(all(test, target_os = "windows"))]
+mod qa;
+#[cfg(all(test, target_os = "windows"))]
+mod hold_rendering_tests;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn verify_background_blur(painter: &mut prpr::ui::TextPainter) {
+    qa::background_blur_regression(painter);
+}
 
 /// 主题预设的显示名。
 fn ui_preset_name(i: usize) -> String {
@@ -158,12 +181,14 @@ static STAFF_LIST: Lazy<StaffList> = Lazy::new(|| {
     serde_yaml::from_str(data).unwrap()
 });
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SettingListType {
     General,
     Audio,
     Chart,
+    Performance,
     Debug,
+    Experience,
     About,
 }
 
@@ -171,7 +196,9 @@ pub struct SettingsPage {
     list_general: GeneralList,
     list_audio: AudioList,
     list_chart: ChartList,
+    list_performance: PerformanceList,
     list_debug: DebugList,
+    list_experience: ExperienceList,
 
     tabs: Tabs<SettingListType>,
 
@@ -179,25 +206,31 @@ pub struct SettingsPage {
     save_time: f32,
 
     icon: SafeTexture,
+    search: search::Search,
 }
 
 impl SettingsPage {
     const SAVE_TIME: f32 = 0.5;
 
-    pub fn new(icon: SafeTexture, icon_lang: SafeTexture) -> Self {
+    pub fn new(icon: SafeTexture, icon_lang: SafeTexture, search_icon: SafeTexture, close_icon: SafeTexture) -> Self {
         Self {
+            search: search::Search::new(search_icon, close_icon),
             list_general: GeneralList::new(icon_lang),
             list_audio: AudioList::new(),
             list_chart: ChartList::new(),
+            list_performance: PerformanceList::new(),
             list_debug: DebugList::new(),
+            list_experience: ExperienceList::new(),
 
             tabs: Tabs::new([
                 (SettingListType::General, || tl!("general")),
                 (SettingListType::Audio, || tl!("audio")),
                 (SettingListType::Chart, || tl!("chart")),
+                (SettingListType::Performance, || tl!("performance")),
                 (SettingListType::Debug, || tl!("debug")),
+                (SettingListType::Experience, || tl!("experience")),
                 (SettingListType::About, || tl!("about")),
-            ] as [(SettingListType, TitleFn); 5]),
+            ] as [(SettingListType, TitleFn); 7]),
 
             scroll: Scroll::new(),
             save_time: f32::INFINITY,
@@ -221,18 +254,37 @@ impl Page for SettingsPage {
     }
 
     fn touch(&mut self, touch: &Touch, s: &mut SharedState) -> Result<bool> {
+        if self.list_debug.export_busy() {
+            return Ok(true);
+        }
         let t = s.t;
+        let (consumed, tab) = self.search.touch(touch, t);
+        if let Some(tab) = tab {
+            self.tabs.goto(s.rt, tab);
+            self.list_performance.open_all();
+            self.list_debug.section_open = [true; 3];
+            self.scroll.y_scroller.reset();
+        }
+        if consumed {
+            return Ok(true);
+        }
+        if self.search.active() {
+            return Ok(self.scroll.touch(touch, t));
+        }
         if match self.tabs.selected() {
             SettingListType::General => self.list_general.top_touch(touch, t),
             SettingListType::Audio => self.list_audio.top_touch(touch, t),
             SettingListType::Chart => self.list_chart.top_touch(touch, t),
+            SettingListType::Performance => self.list_performance.top_touch(touch, t),
             SettingListType::Debug => self.list_debug.top_touch(touch, t),
+            SettingListType::Experience => self.list_experience.top_touch(touch, t),
             SettingListType::About => false,
         } {
             return Ok(true);
         }
 
         if self.tabs.touch(touch, s.rt) {
+            self.search.target = None;
             return Ok(true);
         }
 
@@ -243,7 +295,9 @@ impl Page for SettingsPage {
             SettingListType::General => self.list_general.touch(touch, t)?,
             SettingListType::Audio => self.list_audio.touch(touch, t)?,
             SettingListType::Chart => self.list_chart.touch(touch, t)?,
+            SettingListType::Performance => self.list_performance.touch(touch, t)?,
             SettingListType::Debug => self.list_debug.touch(touch, t)?,
+            SettingListType::Experience => self.list_experience.touch(touch, t)?,
             SettingListType::About => None,
         } {
             if p {
@@ -256,23 +310,26 @@ impl Page for SettingsPage {
     }
 
     fn update(&mut self, s: &mut SharedState) -> Result<()> {
+        self.list_debug.update_log_export(s.t);
         let t = s.t;
+        if self.search.update() {
+            self.scroll.y_scroller.reset();
+        }
+        if self.tabs.changed() {
+            self.scroll.y_scroller.reset();
+        }
         let changed = match self.tabs.selected() {
             SettingListType::General => self.list_general.update(t)?,
             SettingListType::Audio => self.list_audio.update(t)?,
             SettingListType::Chart => self.list_chart.update(t)?,
+            SettingListType::Performance => self.list_performance.update(t)?,
             SettingListType::Debug => self.list_debug.update(t)?,
+            SettingListType::Experience => self.list_experience.update(t)?,
             SettingListType::About => false,
         };
         self.scroll.update(t);
         if changed {
             self.save_time = t;
-        }
-        // 打开「上传成绩」后，玩家一旦改动判定 / 玩法设置就自动关闭并还原成打开前的配置。
-        #[cfg(record)]
-        if get_data().config.upload_record && get_data_mut().config.sync_upload() {
-            save_data()?;
-            self.save_time = f32::INFINITY;
         }
         if t > self.save_time + Self::SAVE_TIME {
             save_data()?;
@@ -287,6 +344,7 @@ impl Page for SettingsPage {
 
         s.fader.render(ui, s.t, |ui| {
             let r = ui.content_rect();
+            self.search.bar(ui, r.right(), t);
             self.tabs.render(ui, rt, r, |ui, item| {
                 // HUD 自定义：设置列表区域（整体移动 / 缩放；行高仍是固定的 item_row_h()）。
                 const SLOT_LIST: crate::hud::SlotDef = crate::hud::SlotDef::centered("list", [0., 0., 1.65, 1.1], crate::hud::Cap(true, true, true));
@@ -301,12 +359,33 @@ impl Page for SettingsPage {
                 ui.scope(|ui| {
                     ui.dx(r.x);
                     ui.dy(r.y);
-                    self.scroll.render(ui, |ui| match item {
-                        SettingListType::General => self.list_general.render(ui, r, t),
-                        SettingListType::Audio => self.list_audio.render(ui, r, t),
-                        SettingListType::Chart => self.list_chart.render(ui, r, t),
-                        SettingListType::Debug => self.list_debug.render(ui, r, t),
-                        SettingListType::About => render_about(ui, r, &self.icon),
+                    search::FOCUS.with(|f| {
+                        let mut f = f.borrow_mut();
+                        f.0 = self.search.target.clone();
+                        f.1 = None;
+                    });
+                    self.scroll.render(ui, |ui| {
+                        if self.search.active() {
+                            self.search.render(ui, r)
+                        } else {
+                            match item {
+                                SettingListType::General => self.list_general.render(ui, r, t),
+                                SettingListType::Audio => self.list_audio.render(ui, r, t),
+                                SettingListType::Chart => self.list_chart.render(ui, r, t),
+                                SettingListType::Performance => self.list_performance.render(ui, r, t),
+                                SettingListType::Debug => self.list_debug.render(ui, r, t),
+                                SettingListType::Experience => self.list_experience.render(ui, r, t),
+                                SettingListType::About => render_about(ui, r, &self.icon),
+                            }
+                        }
+                    });
+                    search::FOCUS.with(|f| {
+                        let mut f = f.borrow_mut();
+                        if let Some(y) = f.1.take() {
+                            self.scroll.y_scroller.offset += y - r.y - 0.025;
+                            self.search.target = None;
+                        }
+                        f.0 = None;
                     });
                 });
 
@@ -314,7 +393,38 @@ impl Page for SettingsPage {
             })
         })?;
 
+        if *self.tabs.selected() == SettingListType::Performance {
+            self.list_performance.render_top(ui, t);
+        }
+        if *self.tabs.selected() == SettingListType::Debug {
+            self.list_debug.render_top(ui, t);
+        }
+        if *self.tabs.selected() == SettingListType::Experience {
+            self.list_experience.render_top(ui, t);
+        }
+        if self.list_debug.export_busy() {
+            ui.full_loading(tl!("log-exporting"), t);
+        }
         Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        self.list_debug.on_page_resume();
+        Ok(())
+    }
+
+    fn on_back_pressed(&mut self, _s: &mut SharedState) -> bool {
+        if self.list_debug.export_busy() {
+            return true;
+        }
+        if self.search.cancel() {
+            return true;
+        }
+        match self.tabs.selected() {
+            SettingListType::Debug => self.list_debug.picker.take().is_some(),
+            SettingListType::Experience => self.list_experience.close_editor(),
+            _ => false,
+        }
     }
 
     fn next_page(&mut self) -> NextPage {
@@ -332,6 +442,9 @@ impl SettingsPage {
         }
         if matches!(self.tabs.selected(), SettingListType::Chart) {
             return self.list_chart.next_page().unwrap_or_default();
+        }
+        if matches!(self.tabs.selected(), SettingListType::Debug) {
+            return self.list_debug.next_page.take().unwrap_or_default();
         }
         NextPage::None
     }
@@ -383,48 +496,67 @@ fn render_about(ui: &mut Ui, mut r: Rect, icon: &SafeTexture) -> (f32, f32) {
     (ow, r.bottom() + 0.09)
 }
 
-fn render_title<'a>(ui: &mut Ui, title: impl Into<Cow<'a, str>>, subtitle: Option<Cow<'a, str>>) -> f32 {
+// Controls stay in the first part of the row. Wrapped descriptions extend
+// the row's scroll and touch layout before the following control is drawn.
+macro_rules! render_setting_row {
+    ($ui:ident, $height:ident, $width:expr; render_title($label_ui:ident, $title:expr, $subtitle:expr); $($body:tt)*) => {{
+        let (_, row_height) = render_title($label_ui, $title, $subtitle, $width);
+        $($body)*
+        $ui.dy(row_height);
+        $height += row_height;
+    }};
+    ($ui:ident, $height:ident, $width:expr; $($body:tt)*) => {{
+        $($body)*
+        let row_height = item_row_h();
+        $ui.dy(row_height);
+        $height += row_height;
+    }};
+}
+use render_setting_row;
+
+fn render_title<'a>(ui: &mut Ui, title: impl Into<Cow<'a, str>>, subtitle: Option<Cow<'a, str>>, width: f32) -> (f32, f32) {
+    let title = title.into();
+    search::focus(ui, &title);
+
     const TITLE_SIZE: f32 = 0.6;
     const SUBTITLE_SIZE: f32 = 0.35;
     const LEFT: f32 = 0.06;
-    const PAD: f32 = 0.01;
-    const SUB_MAX_WIDTH: f32 = 1.4;
-    if let Some(subtitle) = subtitle {
-        let title = title.into();
-        let r1 = ui.text(Cow::clone(&title)).size(TITLE_SIZE).measure();
-        let r2 = ui
-            .text(Cow::clone(&subtitle))
-            .size(SUBTITLE_SIZE)
-            .max_width(SUB_MAX_WIDTH)
-            .no_baseline()
-            .measure();
-        let h = r1.h + PAD + r2.h;
-        let r1 = ui
-            .text(subtitle)
-            .pos(LEFT, (item_row_h() + h) / 2.)
-            .anchor(0., 1.)
-            .size(SUBTITLE_SIZE)
-            .max_width(SUB_MAX_WIDTH)
-            .color(semi_white(0.6))
-            .draw()
-            .right();
-        let r2 = ui
-            .text(title)
-            .pos(LEFT, (item_row_h() - h) / 2.)
-            .no_baseline()
-            .size(TITLE_SIZE)
-            .draw()
-            .right();
-        r1.max(r2)
-    } else {
-        ui.text(title.into())
-            .pos(LEFT, item_row_h() / 2.)
+    const GAP: f32 = 0.01;
+    const VERTICAL_PAD: f32 = 0.012;
+    let width = width.max(0.2);
+    let row = item_row_h();
+    let Some(subtitle) = subtitle else {
+        let right = ui.text(title)
+            .pos(LEFT, row / 2.)
             .anchor(0., 0.5)
             .no_baseline()
             .size(TITLE_SIZE)
+            .max_width(width)
             .draw()
-            .right()
-    }
+            .right();
+        return (right, row);
+    };
+
+    let title_height = ui.text(title.as_ref()).no_baseline().size(TITLE_SIZE).max_width(width).measure().h;
+    let subtitle_height = ui.text(subtitle.as_ref()).size(SUBTITLE_SIZE).max_width(width).multiline().measure().h;
+    let content_height = title_height + GAP + subtitle_height;
+    let row_height = row.max(content_height + 2. * VERTICAL_PAD);
+    let y = (row_height - content_height) / 2.;
+    let right = ui.text(title)
+        .pos(LEFT, y)
+        .no_baseline()
+        .size(TITLE_SIZE)
+        .max_width(width)
+        .draw()
+        .right();
+    ui.text(subtitle)
+        .pos(LEFT, y + title_height + GAP)
+        .size(SUBTITLE_SIZE)
+        .max_width(width)
+        .multiline()
+        .color(semi_white(0.6))
+        .draw();
+    (right, row_height)
 }
 
 #[inline]
@@ -432,32 +564,8 @@ fn render_switch(ui: &mut Ui, r: Rect, t: f32, btn: &mut DRectButton, on: bool) 
     btn.render_text(ui, r, t, if on { ttl!("switch-on") } else { ttl!("switch-off") }, 0.5, on);
 }
 
-/// 成绩上传协议弹窗。
-///
-/// `ask` = true：这是「要打开上传」的流程，两个按钮，点了同意才继续；`false`：只是查看协议。
-#[cfg(record)]
-fn show_upload_consent(ask: bool) {
-    let mut dialog = Dialog::plain(tl!("upload-consent-title"), tl!("upload-consent-text").into_owned());
-    if ask {
-        dialog = dialog
-            .buttons(vec![tl!("upload-consent-deny").into_owned(), tl!("upload-consent-accept").into_owned()])
-            .listener(move |_dialog, pos| {
-                if pos == 1 {
-                    let config = &mut get_data_mut().config;
-                    config.upload_agreed = true;
-                    config.enable_upload();
-                    let _ = save_data();
-                }
-                false
-            });
-    } else {
-        dialog = dialog.buttons(vec![tl!("ok").into_owned()]);
-    }
-    dialog.show();
-}
-
 #[inline]
-fn right_rect(w: f32) -> Rect {
+pub(super) fn right_rect(w: f32) -> Rect {
     let rh = item_row_h() * 2. / 3.;
     Rect::new(w - 0.3, (item_row_h() - rh) / 2., INTERACT_WIDTH, rh)
 }
@@ -482,6 +590,7 @@ fn reset_all_settings() {
     {
         let data = get_data_mut();
         data.config = defaults.config;
+        data.judge_preset_id = None;
         // 语言回到「跟随系统」，下面 sync_data() 会立刻生效。
         data.language = None;
         data.prefer_reduced_motion = defaults.prefer_reduced_motion;
@@ -494,8 +603,14 @@ fn reset_all_settings() {
         let data = get_data();
         PREFER_REDUCED_MOTION.store(data.prefer_reduced_motion, Ordering::Relaxed);
         prpr::ui::SHOW_FPS.store(data.config.show_fps, Ordering::Relaxed);
+        prpr::ui::FONT_ATLAS_POOL.store(data.config.font_atlas_pool, Ordering::Relaxed);
+        prpr::core::EFFECT_RENDER_OPTIMIZED.store(data.config.effect_render_optimized, Ordering::Relaxed);
         UI_SFX_VOLUME.store(data.config.volume_sfx.to_bits(), Ordering::Relaxed);
         data.config.apply_ui_colors();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Err(err) = crate::set_refresh_rate(get_data().config.preferred_refresh_rate) {
+        show_error(err);
     }
     BGM_VOLUME_UPDATED.store(true, Ordering::Relaxed);
     sync_data();
@@ -522,20 +637,59 @@ fn pick_image(title: &str) -> Option<std::path::PathBuf> {
         .pick_file()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn pick_background() -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title(tl!("item-app-bg").into_owned());
+    #[cfg(feature = "video")]
+    let dialog = dialog.add_filter("image / video", &["png", "jpg", "jpeg", "webp", "bmp", "mp4", "mov", "m4v"]);
+    #[cfg(not(feature = "video"))]
+    let dialog = dialog.add_filter("image", &["png", "jpg", "jpeg", "webp", "bmp"]);
+    dialog.pick_file()
+}
+
+fn import_background(path: &std::path::Path) {
+    match crate::scene::appearance_background::import(path) {
+        Ok(()) => {
+            crate::scene::BACKGROUND_UPDATED.store(true, Ordering::Relaxed);
+            show_message(tl!("item-app-bg-imported")).ok();
+        }
+        Err(err) => show_error(err),
+    }
+}
+
+/// 桌面端选音频（背景音乐）。
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn pick_audio(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("audio", &["mp3", "ogg", "wav", "flac", "m4a", "aac"])
+        .pick_file()
+}
+
 struct GeneralList {
     icon_lang: SafeTexture,
 
     lang_btn: ChooseButton,
+    authorization_btn: DRectButton,
 
     #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
     fullscreen_btn: DRectButton,
 
-    /// 自定义 APP 图标（导入 / 恢复默认）。桌面端改窗口图标，重启后生效。
+    /// 桌面窗口图标与移动端启动图标。
     app_icon_btn: DRectButton,
     app_icon_reset_btn: DRectButton,
+    #[cfg(target_os = "android")]
+    app_icon_shortcut_btn: DRectButton,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    app_icon_task: Option<Task<Result<()>>>,
     /// 自定义主界面背景（导入 / 恢复默认）。
     app_bg_btn: DRectButton,
     app_bg_reset_btn: DRectButton,
+    #[cfg(feature = "video")]
+    background_crossfade_btn: DRectButton,
+    /// 自定义主界面背景音乐（导入 / 恢复默认）。
+    app_bgm_btn: DRectButton,
+    app_bgm_reset_btn: DRectButton,
     /// 自定义立绘（导入 / 恢复默认）。
     appearance_import_btn: DRectButton,
     appearance_reset_btn: DRectButton,
@@ -548,19 +702,18 @@ struct GeneralList {
     /// 主题下拉框里的文案对应的界面语言；语言变了要重建选项。
     theme_lang: Option<String>,
     cache_btn: DRectButton,
+    // Offline mode skips the online session restore entirely; the HYKB channel
+    // requires the online anti-addiction check for every restored session, so
+    // the switch does not exist there.
+    #[cfg(not(feature = "hykb"))]
     offline_btn: DRectButton,
     server_status_btn: DRectButton,
     /// 打开「API 地址」输入（自建 / 私服用）。
     api_url_btn: DRectButton,
-    /// Phira Pro：自服（`phira-pro-api`）地址，留空关闭自服功能。
-    pro_api_url_btn: DRectButton,
     /// 打开「Web 前端地址」输入（自建 / 私服用）。
     web_url_btn: DRectButton,
     /// 打开「服务器状态页地址」输入（自建 / 私服用）。
     status_url_btn: DRectButton,
-    #[cfg(not(target_env = "ohos"))]
-    lowq_btn: DRectButton,
-    prefer_reduced_motion_btn: DRectButton,
     insecure_btn: DRectButton,
     enable_anys_btn: DRectButton,
     anys_gateway_btn: DRectButton,
@@ -572,6 +725,7 @@ struct GeneralList {
     transfer_btn: DRectButton,
     /// 打开「备份与还原」页。
     backup_btn: DRectButton,
+    plugins_btn: DRectButton,
     /// 一键把设置恢复为默认值。
     reset_settings_btn: DRectButton,
     next_page: Option<NextPage>,
@@ -586,23 +740,33 @@ impl GeneralList {
             icon_lang,
 
             lang_btn: ChooseButton::new()
-                .with_options(LANG_NAMES.iter().map(|s| s.to_string()).collect())
+                .with_options(crate::selectable_langs().map(|id| LANG_NAMES[id].to_string()).collect())
                 .with_selected(
                     get_data()
                         .language
                         .as_ref()
                         .and_then(|it| it.parse::<LanguageIdentifier>().ok())
-                        .and_then(|ident| LANG_IDENTS.iter().position(|it| *it == ident))
+                        .and_then(|ident| crate::selectable_langs().position(|id| LANG_IDENTS[id] == ident))
                         .unwrap_or_default(),
                 ),
+
+            authorization_btn: DRectButton::new(),
 
             #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
             fullscreen_btn: DRectButton::new(),
 
             app_icon_btn: DRectButton::new(),
             app_icon_reset_btn: DRectButton::new(),
+            #[cfg(target_os = "android")]
+            app_icon_shortcut_btn: DRectButton::new(),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            app_icon_task: None,
             app_bg_btn: DRectButton::new(),
             app_bg_reset_btn: DRectButton::new(),
+            #[cfg(feature = "video")]
+            background_crossfade_btn: DRectButton::new(),
+            app_bgm_btn: DRectButton::new(),
+            app_bgm_reset_btn: DRectButton::new(),
             appearance_import_btn: DRectButton::new(),
             appearance_reset_btn: DRectButton::new(),
             font_btn: DRectButton::new(),
@@ -618,15 +782,12 @@ impl GeneralList {
             },
             theme_lang: None,
             cache_btn: DRectButton::new(),
+            #[cfg(not(feature = "hykb"))]
             offline_btn: DRectButton::new(),
             server_status_btn: DRectButton::new(),
             api_url_btn: DRectButton::new(),
-            pro_api_url_btn: DRectButton::new(),
             web_url_btn: DRectButton::new(),
             status_url_btn: DRectButton::new(),
-            #[cfg(not(target_env = "ohos"))]
-            lowq_btn: DRectButton::new(),
-            prefer_reduced_motion_btn: DRectButton::new(),
             insecure_btn: DRectButton::new(),
             enable_anys_btn: DRectButton::new(),
             anys_gateway_btn: DRectButton::new(),
@@ -634,6 +795,7 @@ impl GeneralList {
             hud_btn: DRectButton::new(),
             transfer_btn: DRectButton::new(),
             backup_btn: DRectButton::new(),
+            plugins_btn: DRectButton::new(),
             reset_settings_btn: DRectButton::new(),
             next_page: None,
 
@@ -688,7 +850,7 @@ impl GeneralList {
             return Ok(Some(false));
         }
 
-        // Phira Pro：自定义 APP 图标（桌面改窗口图标，重启后生效；移动端存入 data/appearance/icon.*）。
+        #[cfg(not(target_env = "ohos"))]
         if self.app_icon_btn.touch(touch, t) {
             #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
             if let Some(path) = pick_image(&tl!("item-app-icon")) {
@@ -699,38 +861,82 @@ impl GeneralList {
                     Err(err) => show_error(err),
                 }
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if self.app_icon_task.is_none() {
+                match crate::app_icon::select(false) {
+                    Ok(task) => self.app_icon_task = Some(task),
+                    Err(err) => show_error(err),
+                }
+            }
+            return Ok(Some(true));
+        }
+        #[cfg(target_os = "android")]
+        if self.app_icon_shortcut_btn.touch(touch, t) {
             request_mobile_file("icon_import");
             return Ok(Some(true));
         }
+        #[cfg(not(target_env = "ohos"))]
         if self.app_icon_reset_btn.touch(touch, t) {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             match dir::clear_appearance("icon") {
                 Ok(_) => {
                     show_message(tl!("item-app-icon-reset-done")).ok();
                 }
                 Err(err) => show_error(err),
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if self.app_icon_task.is_none() {
+                match crate::app_icon::select(true) {
+                    Ok(task) => self.app_icon_task = Some(task),
+                    Err(err) => show_error(err),
+                }
+            }
             return Ok(Some(true));
         }
         // Phira Pro：自定义背景。
         if self.app_bg_btn.touch(touch, t) {
             #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
-            if let Some(path) = pick_image(&tl!("item-app-bg")) {
-                match dir::import_appearance("background", &path) {
-                    Ok(()) => {
-                        crate::scene::BACKGROUND_UPDATED.store(true, Ordering::Relaxed);
-                        show_message(tl!("item-app-bg-imported")).ok();
-                    }
-                    Err(err) => show_error(err),
-                }
+            if let Some(path) = pick_background() {
+                import_background(&path);
             }
             request_mobile_file("background_import");
             return Ok(Some(true));
         }
         if self.app_bg_reset_btn.touch(touch, t) {
-            match dir::clear_appearance("background") {
+            match crate::scene::appearance_background::clear() {
                 Ok(_) => {
                     crate::scene::BACKGROUND_UPDATED.store(true, Ordering::Relaxed);
                     show_message(tl!("item-app-bg-reset-done")).ok();
+                }
+                Err(err) => show_error(err),
+            }
+            return Ok(Some(true));
+        }
+        #[cfg(feature = "video")]
+        if self.background_crossfade_btn.touch(touch, t) {
+            config.background_video_crossfade ^= true;
+            return Ok(Some(true));
+        }
+        // Phira Pro：自定义背景音乐。
+        if self.app_bgm_btn.touch(touch, t) {
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+            if let Some(path) = pick_audio(&tl!("item-app-bgm")) {
+                match dir::import_appearance_audio("bgm", &path) {
+                    Ok(()) => {
+                        crate::scene::BGM_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-app-bgm-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                }
+            }
+            request_mobile_file("bgm_import");
+            return Ok(Some(true));
+        }
+        if self.app_bgm_reset_btn.touch(touch, t) {
+            match dir::clear_appearance_audio("bgm") {
+                Ok(_) => {
+                    crate::scene::BGM_UPDATED.store(true, Ordering::Relaxed);
+                    show_message(tl!("item-app-bgm-reset-done")).ok();
                 }
                 Err(err) => show_error(err),
             }
@@ -771,22 +977,24 @@ impl GeneralList {
                 .add_filter("font", &["ttf", "otf", "ttc"])
                 .pick_file()
             {
-                match std::fs::copy(&path, dir::custom_font_path()?) {
+                match dir::import_font(&path) {
                     Ok(_) => {
                         self.has_custom_font = true;
                         show_message(tl!("font-imported")).ok();
                     }
-                    Err(err) => show_error(anyhow::Error::new(err).context(tl!("font-import-failed"))),
+                    Err(err) => show_error(err.context(tl!("font-import-failed"))),
                 }
             }
             request_mobile_file("font_import");
             return Ok(Some(true));
         }
         if self.font_reset_btn.touch(touch, t) {
-            if self.has_custom_font {
-                let _ = std::fs::remove_file(dir::custom_font_path()?);
-                self.has_custom_font = false;
-                show_message(tl!("font-reset-done")).ok();
+            match dir::reset_font() {
+                Ok(()) => {
+                    self.has_custom_font = false;
+                    show_message(tl!("font-reset-done")).ok();
+                }
+                Err(err) => show_error(err),
             }
             return Ok(Some(true));
         }
@@ -802,10 +1010,13 @@ impl GeneralList {
 
         if self.cache_btn.touch(touch, t) {
             fs::remove_dir_all(dir::cache()?)?;
+            #[cfg(target_os = "android")]
+            prpr::ext::clear_android_diagnostic_logs()?;
             self.update_cache_size()?;
             show_message(tl!("item-cache-cleared")).ok();
             return Ok(Some(false));
         }
+        #[cfg(not(feature = "hykb"))]
         if self.offline_btn.touch(touch, t) {
             config.offline_mode ^= true;
             return Ok(Some(true));
@@ -814,12 +1025,13 @@ impl GeneralList {
             let _ = open_url(&crate::client::status_url());
             return Ok(Some(true));
         }
+        if self.authorization_btn.touch(touch, t) {
+            save_data()?;
+            crate::license::request_management();
+            return Ok(Some(false));
+        }
         if self.api_url_btn.touch(touch, t) {
             request_input("api_url", InputBox::new().default_text(&config.api_url));
-            return Ok(Some(true));
-        }
-        if self.pro_api_url_btn.touch(touch, t) {
-            request_input("pro_api_url", InputBox::new().default_text(&config.pro_api_url));
             return Ok(Some(true));
         }
         if self.web_url_btn.touch(touch, t) {
@@ -828,16 +1040,6 @@ impl GeneralList {
         }
         if self.status_url_btn.touch(touch, t) {
             request_input("status_url", InputBox::new().default_text(&config.status_url));
-            return Ok(Some(true));
-        }
-        #[cfg(not(target_env = "ohos"))]
-        if self.lowq_btn.touch(touch, t) {
-            config.sample_count = if config.sample_count == 1 { 2 } else { 1 };
-            return Ok(Some(true));
-        }
-        if self.prefer_reduced_motion_btn.touch(touch, t) {
-            data.prefer_reduced_motion ^= true;
-            PREFER_REDUCED_MOTION.store(data.prefer_reduced_motion, Ordering::Relaxed);
             return Ok(Some(true));
         }
         if self.insecure_btn.touch(touch, t) {
@@ -871,6 +1073,10 @@ impl GeneralList {
             self.next_page = Some(NextPage::Overlay(Box::new(TransferPage::new())));
             return Ok(Some(true));
         }
+        if self.plugins_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(super::plugins::PluginManager::new())));
+            return Ok(Some(false));
+        }
         if self.reset_settings_btn.touch(touch, t) {
             confirm_reset_settings();
             return Ok(Some(true));
@@ -896,20 +1102,30 @@ impl GeneralList {
             config.apply_ui_colors();
             return Ok(true);
         }
-        // 移动端系统文件选择器的返回结果（自定义图标 / 背景 / 立绘 / 字体导入）。
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(result) = self.app_icon_task.as_mut().and_then(Task::take) {
+            self.app_icon_task = None;
+            match result {
+                Ok(()) => { show_message(tl!("item-app-icon-applied")).ok(); }
+                Err(err) => show_error(err),
+            }
+        }
+        // 移动端系统文件选择器的返回结果。
         #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
         if let Some((id, file)) = prpr::scene::take_file() {
             match id.as_str() {
-                "icon_import" => match dir::import_appearance("icon", std::path::Path::new(&file)) {
+                #[cfg(target_os = "android")]
+                "icon_import" => match crate::app_icon::pin_custom_image(&file) {
                     Ok(()) => {
-                        show_message(tl!("item-app-icon-imported")).ok();
+                        show_message(tl!("item-app-icon-shortcut-done")).ok();
                     }
                     Err(err) => show_error(err),
                 },
-                "background_import" => match dir::import_appearance("background", std::path::Path::new(&file)) {
+                "background_import" => import_background(std::path::Path::new(&file)),
+                "bgm_import" => match dir::import_appearance_audio("bgm", std::path::Path::new(&file)) {
                     Ok(()) => {
-                        crate::scene::BACKGROUND_UPDATED.store(true, Ordering::Relaxed);
-                        show_message(tl!("item-app-bg-imported")).ok();
+                        crate::scene::BGM_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-app-bgm-imported")).ok();
                     }
                     Err(err) => show_error(err),
                 },
@@ -920,36 +1136,35 @@ impl GeneralList {
                     }
                     Err(err) => show_error(err),
                 },
-                "font_import" => match std::fs::copy(&file, dir::custom_font_path()?) {
+                "font_import" => match dir::import_font(std::path::Path::new(&file)) {
                     Ok(_) => {
                         self.has_custom_font = true;
                         show_message(tl!("font-imported")).ok();
                     }
-                    Err(err) => show_error(anyhow::Error::new(err).context(tl!("font-import-failed"))),
+                    Err(err) => show_error(err.context(tl!("font-import-failed"))),
                 },
                 _ => prpr::scene::return_file(id, file),
             }
         }
         let data = get_data_mut();
         if self.lang_btn.changed() {
-            data.language = Some(LANG_IDENTS[self.lang_btn.selected()].to_string());
+            if let Some(id) = crate::selectable_langs().nth(self.lang_btn.selected()) {
+                data.language = Some(LANG_IDENTS[id].to_string());
+            }
             sync_data();
             return Ok(true);
         }
         if let Some((id, text)) = take_input() {
-            if matches!(id.as_str(), "api_url" | "pro_api_url" | "web_url" | "status_url") {
+            if matches!(id.as_str(), "api_url" | "web_url" | "status_url") {
                 let text = text.trim().trim_end_matches('/').to_owned();
-                // 官服地址留空表示回退到官方地址；自服地址留空表示关闭自服功能；
-                // 其余情况必须是合法的 http(s) URL。
-                let valid =
-                    text.is_empty() || ((text.starts_with("http://") || text.starts_with("https://")) && Url::parse(&text).is_ok());
+                // 官服地址留空表示回退到官方地址；其余情况必须是合法的 http(s) URL。
+                let valid = text.is_empty() || ((text.starts_with("http://") || text.starts_with("https://")) && Url::parse(&text).is_ok());
                 if !valid {
                     show_error(anyhow::anyhow!("{}", tl!("item-url-invalid")));
                     return Ok(false);
                 }
                 match id.as_str() {
                     "api_url" => data.config.api_url = text,
-                    "pro_api_url" => data.config.pro_api_url = text,
                     "web_url" => data.config.web_url = text,
                     _ => data.config.status_url = text,
                 }
@@ -979,28 +1194,40 @@ impl GeneralList {
         let w = r.w;
         let mut h = 0.;
         macro_rules! item {
-            ($($b:tt)*) => {{
-                $($b)*
-                ui.dy(item_row_h());
-                h += item_row_h();
-            }}
+            ($($b:tt)*) => { render_setting_row!(ui, h, (w - 0.48).min(1.2); $($b)*) };
         }
         let rr = right_rect(w);
 
         let data = get_data();
         let config = &data.config;
         item! {
-            let rt = render_title(ui, tl!("item-lang"), None);
+            let (rt, _) = render_title(ui, tl!("item-lang"), None, (w - 0.55).min(1.2));
             let w = 0.06;
             let r = Rect::new(rt + 0.01, (item_row_h() - w) / 2., w, w);
             ui.fill_rect(r, (*self.icon_lang, r));
             self.lang_btn.render(ui, rr, t);
         }
-
         item! {
-            render_title(ui, tl!("item-app-icon"), Some(tl!("item-app-icon-sub")));
+            render_title(ui, crate::license::management_label(), None);
+            self.authorization_btn.render_text(ui, rr, t, tl!("item-blacklist-open"), 0.5, false);
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+        item! {
+            render_title(ui, tl!("item-app-icon"), Some(tl!("item-app-icon-window-sub")));
             self.app_icon_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        item! {
+            render_title(ui, tl!("item-app-icon"), Some(tl!("item-app-icon-launcher-sub")));
+            self.app_icon_btn.render_text(ui, rr, t, tl!("item-app-icon-switch"), 0.5, true);
+        }
+        #[cfg(target_os = "android")]
+        item! {
+            render_title(ui, tl!("item-app-icon-shortcut"), None);
+            self.app_icon_shortcut_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
+        }
+        #[cfg(not(target_env = "ohos"))]
         item! {
             render_title(ui, tl!("item-app-icon-reset"), None);
             self.app_icon_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
@@ -1009,9 +1236,22 @@ impl GeneralList {
             render_title(ui, tl!("item-app-bg"), Some(tl!("item-app-bg-sub")));
             self.app_bg_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
         }
+        #[cfg(feature = "video")]
+        item! {
+            render_title(ui, tl!("item-app-bg-crossfade"), Some(tl!("item-app-bg-crossfade-sub")));
+            render_switch(ui, rr, t, &mut self.background_crossfade_btn, config.background_video_crossfade);
+        }
         item! {
             render_title(ui, tl!("item-app-bg-reset"), None);
             self.app_bg_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-app-bgm"), Some(tl!("item-app-bgm-sub")));
+            self.app_bgm_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
+        }
+        item! {
+            render_title(ui, tl!("item-app-bgm-reset"), None);
+            self.app_bgm_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
         }
         item! {
             render_title(ui, tl!("item-appearance-import"), Some(tl!("item-appearance-import-sub")));
@@ -1040,6 +1280,7 @@ impl GeneralList {
             render_switch(ui, rr, t, &mut self.fullscreen_btn, config.fullscreen_mode);
         }
 
+        #[cfg(not(feature = "hykb"))]
         item! {
             render_title(ui, tl!("item-offline"), Some(tl!("item-offline-sub")));
             render_switch(ui, rr, t, &mut self.offline_btn, config.offline_mode);
@@ -1057,16 +1298,6 @@ impl GeneralList {
                 Cow::Owned(config.api_url.clone())
             };
             self.api_url_btn.render_text(ui, rr, t, shown, 0.4, false);
-        }
-        item! {
-            render_title(ui, tl!("item-pro-api-url"), Some(tl!("item-pro-api-url-sub")));
-            // 留空 = 关闭自服功能。
-            let shown: String = if config.pro_api_url.is_empty() {
-                tl!("item-pro-api-url-off").to_string()
-            } else {
-                config.pro_api_url.clone()
-            };
-            self.pro_api_url_btn.render_text(ui, rr, t, &shown, 0.4, false);
         }
         item! {
             render_title(ui, tl!("item-web-url"), Some(tl!("item-web-url-sub")));
@@ -1087,22 +1318,16 @@ impl GeneralList {
             self.status_url_btn.render_text(ui, rr, t, shown, 0.4, false);
         }
         item! {
-            render_title(ui, tl!("item-prefer-reduced-motion"), Some(tl!("item-prefer-reduced-motion-sub")));
-            render_switch(ui, rr, t, &mut self.prefer_reduced_motion_btn, data.prefer_reduced_motion);
-        }
-        #[cfg(not(target_env = "ohos"))]
-        item! {
-            render_title(ui, tl!("item-lowq"), Some(tl!("item-lowq-sub")));
-            render_switch(ui, rr, t, &mut self.lowq_btn, config.sample_count == 1);
-        }
-        item! {
-            let cache_size = if let Some(size) = self.cache_size {
+            render_title(ui, tl!("item-clear-cache"), Some(if let Some(size) = self.cache_size {
                 Cow::Owned(tl!("item-cache-size", "size" => ByteSize(size).to_string()))
             } else {
                 tl!("item-cache-size-loading")
-            };
-            render_title(ui, tl!("item-clear-cache"), Some(cache_size));
+            }));
             self.cache_btn.render_text(ui, rr, t, tl!("item-clear-cache-btn"), 0.5, true);
+        }
+        #[cfg(target_os = "android")]
+        item! {
+            render_title(ui, tl!("item-android-logs"), Some(tl!("item-android-logs-sub")));
         }
         ui.dy(0.04);
         h += 0.04;
@@ -1135,6 +1360,10 @@ impl GeneralList {
             self.backup_btn.render_text(ui, rr, t, tl!("backup-open"), 0.5, false);
         }
         item! {
+            render_title(ui, tl!("plugins-settings"), Some(tl!("plugins-settings-sub")));
+            self.plugins_btn.render_text(ui, rr, t, tl!("judgement-open"), 0.42, false);
+        }
+        item! {
             render_title(ui, tl!("item-reset-settings"), Some(tl!("item-reset-settings-sub")));
             self.reset_settings_btn.render_text(ui, rr, t, tl!("item-reset-settings-btn"), 0.5, false);
         }
@@ -1152,7 +1381,7 @@ struct AudioList {
     cali_btn: DRectButton,
     #[cfg(not(target_os = "android"))]
     preferred_sample_rate_btn: DRectButton,
-    #[cfg(target_env = "ohos")]
+    #[cfg(not(target_os = "android"))]
     audio_buffer_size_btn: DRectButton,
     cali_task: LocalTask<Result<OffsetPage>>,
     next_page: Option<NextPage>,
@@ -1168,7 +1397,7 @@ impl AudioList {
             cali_btn: DRectButton::new(),
             #[cfg(not(target_os = "android"))]
             preferred_sample_rate_btn: DRectButton::new(),
-            #[cfg(target_env = "ohos")]
+            #[cfg(not(target_os = "android"))]
             audio_buffer_size_btn: DRectButton::new(),
 
             cali_task: None,
@@ -1213,12 +1442,11 @@ impl AudioList {
             config.preferred_sample_rate = options[(selected + 1) % options.len()];
             return Ok(Some(true));
         }
-        #[cfg(target_env = "ohos")]
+        #[cfg(not(target_os = "android"))]
         if self.audio_buffer_size_btn.touch(touch, t) {
-            let options = [128u32, 256u32, 512u32];
-            let current = config.audio_buffer_size.unwrap_or(256);
-            let selected = options.iter().position(|&r| r == current).unwrap_or(1);
-            config.audio_buffer_size = Some(options[(selected + 1) % options.len()]);
+            let options = [None, Some(128), Some(256), Some(512), Some(1024)];
+            let selected = options.iter().position(|&size| size == config.audio_buffer_size).unwrap_or(0);
+            config.audio_buffer_size = options[(selected + 1) % options.len()];
             return Ok(Some(true));
         }
         Ok(None)
@@ -1243,11 +1471,7 @@ impl AudioList {
         let w = r.w;
         let mut h = 0.;
         macro_rules! item {
-            ($($b:tt)*) => {{
-                $($b)*
-                ui.dy(item_row_h());
-                h += item_row_h();
-            }}
+            ($($b:tt)*) => { render_setting_row!(ui, h, (w - 0.48).min(1.2); $($b)*) };
         }
         let rr = right_rect(w);
 
@@ -1283,11 +1507,14 @@ impl AudioList {
             };
             self.preferred_sample_rate_btn.render_text(ui, rr, t, text, 0.5, false);
         }
-        #[cfg(target_env = "ohos")]
+        #[cfg(not(target_os = "android"))]
         item! {
             render_title(ui, tl!("item-audio-buffer-size"), None);
-            let buf_size = config.audio_buffer_size.unwrap_or(256);
-            self.audio_buffer_size_btn.render_text(ui, rr, t, format!("{}", buf_size), 0.5, false);
+            let text = match config.audio_buffer_size {
+                Some(size) => size.to_string(),
+                None => tl!("preferred-sample-rate-default").to_string(),
+            };
+            self.audio_buffer_size_btn.render_text(ui, rr, t, text, 0.5, false);
         }
         (w, h)
     }
@@ -1299,12 +1526,14 @@ impl AudioList {
 
 struct ChartList {
     show_acc_btn: DRectButton,
+    /// 显示「剩余音符全 Perfect 时的最高准确率」。
+    show_max_acc_btn: DRectButton,
+    show_judgement_details_btn: DRectButton,
+    show_perfect_combo_btn: DRectButton,
     ap_fc_indicator_btn: DRectButton,
     show_avg_fps_btn: DRectButton,
     dc_pause_btn: DRectButton,
     dhint_btn: DRectButton,
-    opt_btn: DRectButton,
-    block_simple_btn: DRectButton,
     use_keyboard_btn: DRectButton,
     speed_slider: Slider,
     size_slider: Slider,
@@ -1312,37 +1541,29 @@ struct ChartList {
     flow_speed_slider: Slider,
     /// 上/下隐强度：音符出现/消失的高度，0 为官方表现。
     fade_strength_slider: Slider,
+    background_blur_slider: Slider,
     /// 「自定义游玩宽高比」开关。
     custom_aspect_btn: DRectButton,
     /// 打开游玩宽高比输入框。
     aspect_btn: DRectButton,
     /// 局内判定偏移条开关。
     offset_indicator_btn: DRectButton,
-    limit_perfect_plus_btn: DRectButton,
-    limit_perfect_btn: DRectButton,
-    limit_good_btn: DRectButton,
-    limit_bad_btn: DRectButton,
-    hold_tail_btn: DRectButton,
-    auto_retry_slider: Slider,
-    retry_lead_slider: Slider,
-    practice_ramp_btn: DRectButton,
-    practice_speed_slider: Slider,
-    practice_step_slider: Slider,
+    timing_offset_btn: DRectButton,
+    early_late_btn: DRectButton,
+    pass_rate_btn: DRectButton,
+    early_late_position_btn: DRectButton,
     hp_mode_btn: DRectButton,
+    hp_disable_healing_btn: DRectButton,
+    hp_failure_btn: DRectButton,
     hp_amount_slider: Slider,
     hp_width_slider: Slider,
     hp_height_slider: Slider,
-    hp_scale_slider: Slider,
+    hp_capacity_slider: Slider,
     hp_color_btn: DRectButton,
-    late_leniency_slider: Slider,
-    drag_protect_btn: DRectButton,
-    flick_protect_btn: DRectButton,
     combo_text_btn: DRectButton,
     judge_chart_btn: DRectButton,
-    #[cfg(record)]
-    upload_btn: DRectButton,
-    #[cfg(record)]
-    upload_consent_btn: DRectButton,
+    judgement_btn: DRectButton,
+    replays_btn: DRectButton,
     history_btn: DRectButton,
     next_page: Option<NextPage>,
 }
@@ -1351,45 +1572,38 @@ impl ChartList {
     pub fn new() -> Self {
         Self {
             show_acc_btn: DRectButton::new(),
+            show_max_acc_btn: DRectButton::new(),
+            show_judgement_details_btn: DRectButton::new(),
+            show_perfect_combo_btn: DRectButton::new(),
             ap_fc_indicator_btn: DRectButton::new(),
             show_avg_fps_btn: DRectButton::new(),
             dc_pause_btn: DRectButton::new(),
             dhint_btn: DRectButton::new(),
-            opt_btn: DRectButton::new(),
-            block_simple_btn: DRectButton::new(),
             use_keyboard_btn: DRectButton::new(),
-            speed_slider: Slider::new(if cfg!(flash) { 1.0..2.0 } else { 0.5..2.0 }, 0.05),
+            speed_slider: Slider::new(if cfg!(flash) { 1.0..2.0 } else { 0.5..2.0 }, 0.01),
             size_slider: Slider::new(0.8..1.2, 0.005),
-            flow_speed_slider: Slider::new(0.5..4.0, 0.05),
+            flow_speed_slider: Slider::new(0.5..4.0, 0.01),
             fade_strength_slider: Slider::new(0.0..1.0, 0.05),
+            background_blur_slider: Slider::new(0.0..1.0, 0.01),
             custom_aspect_btn: DRectButton::new(),
             aspect_btn: DRectButton::new(),
             offset_indicator_btn: DRectButton::new(),
-            limit_perfect_plus_btn: DRectButton::new(),
-            limit_perfect_btn: DRectButton::new(),
-            limit_good_btn: DRectButton::new(),
-            limit_bad_btn: DRectButton::new(),
-            hold_tail_btn: DRectButton::new(),
-            auto_retry_slider: Slider::new(0.0..10.0, 1.0),
-            retry_lead_slider: Slider::new(0.0..10.0, 0.5),
-            practice_ramp_btn: DRectButton::new(),
-            practice_speed_slider: Slider::new(0.3..1.0, 0.05),
-            practice_step_slider: Slider::new(0.05..0.5, 0.05),
+            timing_offset_btn: DRectButton::new(),
+            early_late_btn: DRectButton::new(),
+            pass_rate_btn: DRectButton::new(),
+            early_late_position_btn: DRectButton::new(),
             hp_mode_btn: DRectButton::new(),
-            hp_amount_slider: Slider::new(0.2..3.0, 0.1),
+            hp_disable_healing_btn: DRectButton::new(),
+            hp_failure_btn: DRectButton::new(),
+            hp_amount_slider: Slider::new(Config::MIN_HP_DAMAGE..Config::MAX_HP_DAMAGE, 0.1),
             hp_width_slider: Slider::new(0.1..1.0, 0.01),
             hp_height_slider: Slider::new(0.5..3.0, 0.1),
-            hp_scale_slider: Slider::new(0.2..3.0, 0.1),
+            hp_capacity_slider: Slider::new(Config::MIN_HP_CAPACITY as f32..Config::MAX_HP_CAPACITY as f32, 1.),
             hp_color_btn: DRectButton::new(),
-            late_leniency_slider: Slider::new(0.0..200.0, 5.0),
-            drag_protect_btn: DRectButton::new(),
-            flick_protect_btn: DRectButton::new(),
             combo_text_btn: DRectButton::new(),
             judge_chart_btn: DRectButton::new(),
-            #[cfg(record)]
-            upload_btn: DRectButton::new(),
-            #[cfg(record)]
-            upload_consent_btn: DRectButton::new(),
+            judgement_btn: DRectButton::new(),
+            replays_btn: DRectButton::new(),
             history_btn: DRectButton::new(),
             next_page: None,
         }
@@ -1404,6 +1618,18 @@ impl ChartList {
         let config = &mut data.config;
         if self.show_acc_btn.touch(touch, t) {
             config.show_acc ^= true;
+            return Ok(Some(true));
+        }
+        if self.show_max_acc_btn.touch(touch, t) {
+            config.show_max_acc ^= true;
+            return Ok(Some(true));
+        }
+        if self.show_judgement_details_btn.touch(touch, t) {
+            config.show_judgement_details ^= true;
+            return Ok(Some(true));
+        }
+        if self.show_perfect_combo_btn.touch(touch, t) {
+            config.show_perfect_combo ^= true;
             return Ok(Some(true));
         }
         if self.ap_fc_indicator_btn.touch(touch, t) {
@@ -1422,14 +1648,6 @@ impl ChartList {
             config.double_hint ^= true;
             return Ok(Some(true));
         }
-        if self.opt_btn.touch(touch, t) {
-            config.aggressive ^= true;
-            return Ok(Some(true));
-        }
-        if self.block_simple_btn.touch(touch, t) {
-            config.block_area_simple ^= true;
-            return Ok(Some(true));
-        }
         // Phira Pro Flash（轻量版）：不提供键盘模式。
         if !cfg!(flash) && self.use_keyboard_btn.touch(touch, t) {
             config.use_keyboard ^= true;
@@ -1442,6 +1660,9 @@ impl ChartList {
             return Ok(wt);
         }
         if let wt @ Some(_) = self.fade_strength_slider.touch(touch, t, &mut config.fade_strength) {
+            return Ok(wt);
+        }
+        if let wt @ Some(_) = self.background_blur_slider.touch(touch, t, &mut config.gameplay_background_blur) {
             return Ok(wt);
         }
         // 自定义游玩宽高比：开关直接切换「覆盖 / 跟随谱面」，数值行打开输入框。
@@ -1459,66 +1680,32 @@ impl ChartList {
             config.offset_indicator ^= true;
             return Ok(Some(true));
         }
+        if self.timing_offset_btn.touch(touch, t) {
+            config.show_timing_offset ^= true;
+            return Ok(Some(true));
+        }
+        if self.early_late_btn.touch(touch, t) {
+            config.show_early_late ^= true;
+            return Ok(Some(true));
+        }
+        if self.pass_rate_btn.touch(touch, t) {
+            config.show_pass_rate ^= true;
+            return Ok(Some(true));
+        }
+        if config.show_early_late && self.early_late_position_btn.touch(touch, t) {
+            config.early_late_position = if config.early_late_position == 0 { 1 } else { 0 };
+            return Ok(Some(true));
+        }
         if let wt @ Some(_) = self.size_slider.touch(touch, t, &mut config.note_scale) {
             return Ok(wt);
         }
-        if let wt @ Some(_) = self.auto_retry_slider.touch(touch, t, &mut config.auto_retry) {
-            return Ok(wt);
+        if !cfg!(flash) && self.judgement_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(JudgementPage::new())));
+            return Ok(Some(false));
         }
-        if let wt @ Some(_) = self.retry_lead_slider.touch(touch, t, &mut config.retry_lead) {
-            return Ok(wt);
-        }
-        // Phira Pro Flash（轻量版）：不提供变速练习。
-        if !cfg!(flash) {
-            if let wt @ Some(_) = self.practice_speed_slider.touch(touch, t, &mut config.practice_speed_start) {
-                return Ok(wt);
-            }
-            if let wt @ Some(_) = self.practice_step_slider.touch(touch, t, &mut config.practice_speed_step) {
-                return Ok(wt);
-            }
-            if self.practice_ramp_btn.touch(touch, t) {
-                config.practice_ramp ^= true;
-                return Ok(Some(true));
-            }
-        }
-        // Phira Pro Flash（轻量版）：不提供改判（判定窗口）与 Hold 尾判。
-        if !cfg!(flash) {
-            // 判定窗口：点按钮直接填数值（不再用滑块）。
-            if self.limit_perfect_plus_btn.touch(touch, t) {
-                request_input("lim_perfect_plus", InputBox::new().default_text(format!("{:.0}", config.lim_perfect_plus_ms)));
-                return Ok(Some(true));
-            }
-            if self.limit_perfect_btn.touch(touch, t) {
-                request_input("lim_perfect", InputBox::new().default_text(format!("{:.0}", config.lim_perfect_ms)));
-                return Ok(Some(true));
-            }
-            if self.limit_good_btn.touch(touch, t) {
-                request_input("lim_good", InputBox::new().default_text(format!("{:.0}", config.lim_good_ms)));
-                return Ok(Some(true));
-            }
-            if self.limit_bad_btn.touch(touch, t) {
-                request_input("lim_bad", InputBox::new().default_text(format!("{:.0}", config.lim_bad_ms)));
-                return Ok(Some(true));
-            }
-            if self.hold_tail_btn.touch(touch, t) {
-                config.hold_tail_judge ^= true;
-                return Ok(Some(true));
-            }
-        }
-        // Phira Pro Flash（轻量版）：不提供晚按补偿 / 黄键保护 / 红键保护。
-        if !cfg!(flash) {
-            if let wt @ Some(_) = self.late_leniency_slider.touch(touch, t, &mut config.late_leniency_ms) {
-                config.late_leniency_ms = config.late_leniency_ms.clamp(0., prpr::config::Config::LATE_LENIENCY_MAX);
-                return Ok(wt);
-            }
-            if self.drag_protect_btn.touch(touch, t) {
-                config.drag_protect ^= true;
-                return Ok(Some(true));
-            }
-            if self.flick_protect_btn.touch(touch, t) {
-                config.flick_protect ^= true;
-                return Ok(Some(true));
-            }
+        if self.replays_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(super::replays::ReplayManager::new(None, false))));
+            return Ok(Some(false));
         }
         if self.combo_text_btn.touch(touch, t) {
             request_input("combo_text", InputBox::new().default_text(&config.combo_text));
@@ -1528,31 +1715,15 @@ impl ChartList {
             config.ending_judge_chart ^= true;
             return Ok(Some(true));
         }
-        if let wt @ Some(_) = self.hp_scale_slider.touch(touch, t, &mut config.hp_scale) {
-            config.hp_scale = config.hp_scale.clamp(0.2, 3.0);
-            return Ok(wt);
+        let mut hp_capacity = config.hp_capacity() as f32;
+        if let Some(changed) = self.hp_capacity_slider.touch(touch, t, &mut hp_capacity) {
+            if changed {
+                config.set_hp_capacity(hp_capacity as u32);
+            }
+            return Ok(Some(changed));
         }
         if self.hp_color_btn.touch(touch, t) {
             config.hp_color = config.hp_color.next();
-            return Ok(Some(true));
-        }
-        #[cfg(record)]
-        if self.upload_btn.touch(touch, t) {
-            if config.upload_record {
-                // 已经开着：关掉，并还原成打开前的配置
-                config.disable_upload();
-            } else if config.upload_agreed {
-                // 之前同意过：直接打开（切到官方默认）
-                config.enable_upload();
-            } else {
-                // 第一次打开：先看协议，同意了才真正打开
-                show_upload_consent(true);
-            }
-            return Ok(Some(true));
-        }
-        #[cfg(record)]
-        if self.upload_consent_btn.touch(touch, t) {
-            show_upload_consent(false);
             return Ok(Some(true));
         }
         if self.history_btn.touch(touch, t) {
@@ -1561,6 +1732,17 @@ impl ChartList {
         }
         if self.hp_mode_btn.touch(touch, t) {
             config.hp_mode ^= true;
+            return Ok(Some(true));
+        }
+        if self.hp_disable_healing_btn.touch(touch, t) {
+            config.hp_disable_healing ^= true;
+            return Ok(Some(true));
+        }
+        if self.hp_failure_btn.touch(touch, t) {
+            config.hp_failure_effect = match config.hp_failure_effect {
+                HealthFailureEffect::RedFlash => HealthFailureEffect::Slowdown,
+                HealthFailureEffect::Slowdown => HealthFailureEffect::RedFlash,
+            };
             return Ok(Some(true));
         }
         if let wt @ Some(_) = self.hp_amount_slider.touch(touch, t, &mut config.hp_amount) {
@@ -1576,8 +1758,6 @@ impl ChartList {
     }
 
     pub fn update(&mut self, _t: f32) -> Result<bool> {
-        // 判定窗口的数值输入：解析后交给 `Config::set_judge_window`，
-        // 由它保证 perfect+ < perfect < good < bad 并做连带调整。
         if let Some((id, text)) = take_input() {
             // 连击文字：这一行渲染在「谱面」页，输入处理也必须在这里。
             // 之前放在通用页的 update 里，而 `SettingsPage::update` 只更新**当前选中页**，
@@ -1603,25 +1783,6 @@ impl ChartList {
                     }
                 };
             }
-            let idx = match id.as_str() {
-                "lim_perfect_plus" => Some(0),
-                "lim_perfect" => Some(1),
-                "lim_good" => Some(2),
-                "lim_bad" => Some(3),
-                _ => None,
-            };
-            if let Some(idx) = idx {
-                return match text.trim().parse::<f32>() {
-                    Ok(v) => {
-                        get_data_mut().config.set_judge_window(idx, v);
-                        Ok(true)
-                    }
-                    Err(_) => {
-                        show_error(anyhow::anyhow!(tl!("judge-window-invalid").into_owned()));
-                        Ok(false)
-                    }
-                };
-            }
             return_input(id, text);
         }
         Ok(false)
@@ -1631,11 +1792,7 @@ impl ChartList {
         let w = r.w;
         let mut h = 0.;
         macro_rules! item {
-            ($($b:tt)*) => {{
-                $($b)*
-                ui.dy(item_row_h());
-                h += item_row_h();
-            }}
+            ($($b:tt)*) => { render_setting_row!(ui, h, (w - 0.48).min(1.2); $($b)*) };
         }
         let rr = right_rect(w);
 
@@ -1644,6 +1801,18 @@ impl ChartList {
         item! {
             render_title(ui, tl!("item-show-acc"), None);
             render_switch(ui, rr, t, &mut self.show_acc_btn, config.show_acc);
+        }
+        item! {
+            render_title(ui, tl!("item-show-max-acc"), Some(tl!("item-show-max-acc-sub")));
+            render_switch(ui, rr, t, &mut self.show_max_acc_btn, config.show_max_acc);
+        }
+        item! {
+            render_title(ui, tl!("item-show-judgement-details"), Some(tl!("item-show-judgement-details-sub")));
+            render_switch(ui, rr, t, &mut self.show_judgement_details_btn, config.show_judgement_details);
+        }
+        item! {
+            render_title(ui, tl!("item-show-perfect-combo"), Some(tl!("item-show-perfect-combo-sub")));
+            render_switch(ui, rr, t, &mut self.show_perfect_combo_btn, config.show_perfect_combo);
         }
         item! {
             render_title(ui, tl!("item-ap-fc-indicator"), Some(tl!("item-ap-fc-indicator-sub")));
@@ -1660,14 +1829,6 @@ impl ChartList {
         item! {
             render_title(ui, tl!("item-dhint"), Some(tl!("item-dhint-sub")));
             render_switch(ui, rr, t, &mut self.dhint_btn, config.double_hint);
-        }
-        item! {
-            render_title(ui, tl!("item-opt"), Some(tl!("item-opt-sub")));
-            render_switch(ui, rr, t, &mut self.opt_btn, config.aggressive);
-        }
-        item! {
-            render_title(ui, tl!("item-block-simple"), Some(tl!("item-block-simple-sub")));
-            render_switch(ui, rr, t, &mut self.block_simple_btn, config.block_area_simple);
         }
         // Phira Pro Flash（轻量版）：不提供键盘模式。
         if !cfg!(flash) {
@@ -1698,6 +1859,10 @@ impl ChartList {
             self.size_slider.render(ui, rr, t, config.note_scale, format!("{:.3}", config.note_scale));
         }
         item! {
+            render_title(ui, tl!("item-gameplay-background-blur"), None);
+            self.background_blur_slider.render(ui, rr, t, config.gameplay_background_blur, format!("{:.2}", config.gameplay_background_blur));
+        }
+        item! {
             render_title(ui, tl!("item-custom-aspect"), Some(tl!("item-custom-aspect-sub")));
             render_switch(ui, rr, t, &mut self.custom_aspect_btn, config.aspect_ratio.is_some());
         }
@@ -1712,58 +1877,34 @@ impl ChartList {
             render_title(ui, tl!("item-offset-indicator"), Some(tl!("item-offset-indicator-sub")));
             render_switch(ui, rr, t, &mut self.offset_indicator_btn, config.offset_indicator);
         }
-        ui.dy(0.04);
-        h += 0.04;
-        // Phira Pro Flash（轻量版）：不提供改判（判定窗口）与 Hold 尾判。
-        if !cfg!(flash) {
-            item! {
-                render_title(ui, tl!("item-limit-perfect-plus"), None);
-                self.limit_perfect_plus_btn
-                    .render_text(ui, rr, t, format!("±{:.0} ms", config.lim_perfect_plus_ms), 0.42, false);
-            }
-            item! {
-                render_title(ui, tl!("item-limit-perfect"), None);
-                self.limit_perfect_btn
-                    .render_text(ui, rr, t, format!("±{:.0} ms", config.lim_perfect_ms), 0.42, false);
-            }
-            item! {
-                render_title(ui, tl!("item-limit-good"), None);
-                self.limit_good_btn
-                    .render_text(ui, rr, t, format!("±{:.0} ms", config.lim_good_ms), 0.42, false);
-            }
-            item! {
-                render_title(ui, tl!("item-limit-bad"), None);
-                self.limit_bad_btn
-                    .render_text(ui, rr, t, format!("±{:.0} ms", config.lim_bad_ms), 0.42, false);
-            }
-            item! {
-                render_title(ui, tl!("item-hold-tail-judge"), Some(tl!("item-hold-tail-judge-sub")));
-                render_switch(ui, rr, t, &mut self.hold_tail_btn, config.hold_tail_judge);
-            }
-        }
-        ui.dy(0.04);
         item! {
-            render_title(ui, tl!("item-auto-retry"), Some(tl!("item-auto-retry-sub")));
-            self.auto_retry_slider.render(ui, rr, t, config.auto_retry, format!("{}", config.auto_retry.round() as u32));
+            render_title(ui, tl!("item-timing-offset"), Some(tl!("item-timing-offset-sub")));
+            render_switch(ui, rr, t, &mut self.timing_offset_btn, config.show_timing_offset);
         }
         item! {
-            render_title(ui, tl!("item-retry-lead"), Some(tl!("item-retry-lead-sub")));
-            self.retry_lead_slider.render(ui, rr, t, config.retry_lead, format!("{:.1}s", config.retry_lead));
+            render_title(ui, tl!("item-early-late"), Some(tl!("item-early-late-sub")));
+            render_switch(ui, rr, t, &mut self.early_late_btn, config.show_early_late);
         }
-        // Phira Pro Flash（轻量版）：不提供变速练习。
+        item! {
+            render_title(ui, tl!("item-pass-rate"), Some(tl!("item-pass-rate-sub")));
+            render_switch(ui, rr, t, &mut self.pass_rate_btn, config.show_pass_rate);
+        }
+        if config.show_early_late {
+            item! {
+                render_title(ui, tl!("item-early-late-position"), None);
+                self.early_late_position_btn.render_text(ui, rr, t,
+                    tl!(if config.early_late_position == 1 { "item-early-late-bottom" } else { "item-early-late-indicator" }), 0.38, false);
+            }
+        }
         if !cfg!(flash) {
             item! {
-                render_title(ui, tl!("item-practice-ramp"), Some(tl!("item-practice-ramp-sub")));
-                render_switch(ui, rr, t, &mut self.practice_ramp_btn, config.practice_ramp);
+                render_title(ui, tl!("judgement-settings"), Some(tl!("judgement-settings-sub")));
+                self.judgement_btn.render_text(ui, rr, t, tl!("judgement-open"), 0.42, false);
             }
-            item! {
-                render_title(ui, tl!("item-practice-speed"), None);
-                self.practice_speed_slider.render(ui, rr, t, config.practice_speed_start, format!("{:.2}x", config.practice_speed_start));
-            }
-            item! {
-                render_title(ui, tl!("item-practice-step"), None);
-                self.practice_step_slider.render(ui, rr, t, config.practice_speed_step, format!("+{:.2}x", config.practice_speed_step));
-            }
+        }
+        item! {
+            render_title(ui, tl!("replays-settings"), Some(tl!("replays-settings-sub")));
+            self.replays_btn.render_text(ui, rr, t, tl!("judgement-open"), 0.42, false);
         }
         h += 0.04;
         item! {
@@ -1771,8 +1912,26 @@ impl ChartList {
             render_switch(ui, rr, t, &mut self.hp_mode_btn, config.hp_mode);
         }
         item! {
+            render_title(ui, tl!("item-hp-disable-healing"), Some(tl!("item-hp-disable-healing-sub")));
+            render_switch(ui, rr, t, &mut self.hp_disable_healing_btn, config.hp_disable_healing);
+        }
+        item! {
+            render_title(ui, tl!("item-hp-failure-effect"), None);
+            let label = match config.hp_failure_effect {
+                HealthFailureEffect::RedFlash => tl!("hp-failure-red-flash"),
+                HealthFailureEffect::Slowdown => tl!("hp-failure-slowdown"),
+            };
+            self.hp_failure_btn.render_text(ui, rr, t, label, 0.46, false);
+        }
+        item! {
+            render_title(ui, tl!("item-hp-capacity"), None);
+            let capacity = config.hp_capacity();
+            self.hp_capacity_slider.render(ui, rr, t, capacity as f32, capacity.to_string());
+        }
+        item! {
             render_title(ui, tl!("item-hp-amount"), None);
-            self.hp_amount_slider.render(ui, rr, t, config.hp_amount, format!("{:.1}x", config.hp_amount));
+            let damage = config.hp_damage();
+            self.hp_amount_slider.render(ui, rr, t, damage, format!("{damage:.1}x"));
         }
         item! {
             render_title(ui, tl!("item-hp-width"), None);
@@ -1783,21 +1942,6 @@ impl ChartList {
             self.hp_height_slider.render(ui, rr, t, config.hp_height, format!("{:.1}x", config.hp_height));
         }
         h += 0.04;
-        // Phira Pro Flash（轻量版）：不提供晚按补偿 / 黄键保护 / 红键保护。
-        if !cfg!(flash) {
-            item! {
-                render_title(ui, tl!("item-late-leniency"), Some(tl!("item-late-leniency-sub")));
-                self.late_leniency_slider.render(ui, rr, t, config.late_leniency_ms, format!("{:.0} ms", config.late_leniency_ms));
-            }
-            item! {
-                render_title(ui, tl!("item-drag-protect"), Some(tl!("item-drag-protect-sub")));
-                render_switch(ui, rr, t, &mut self.drag_protect_btn, config.drag_protect);
-            }
-            item! {
-                render_title(ui, tl!("item-flick-protect"), Some(tl!("item-flick-protect-sub")));
-                render_switch(ui, rr, t, &mut self.flick_protect_btn, config.flick_protect);
-            }
-        }
         item! {
             render_title(ui, tl!("item-combo-text"), Some(tl!("item-combo-text-sub")));
             let label = if config.combo_text.is_empty() {
@@ -1812,10 +1956,6 @@ impl ChartList {
             render_switch(ui, rr, t, &mut self.judge_chart_btn, config.ending_judge_chart);
         }
         item! {
-            render_title(ui, tl!("item-hp-scale"), None);
-            self.hp_scale_slider.render(ui, rr, t, config.hp_scale, format!("{:.1}x", config.hp_scale));
-        }
-        item! {
             render_title(ui, tl!("item-hp-color"), None);
             // 按钮本体只画底衬，色块由上面覆一层填充色表示当前颜色。
             self.hp_color_btn.render_text(ui, rr, t, "", 0.5, false);
@@ -1824,17 +1964,6 @@ impl ChartList {
             ui.fill_rect(rr.feather(-0.012), Color::new(cr, cg, cb, 0.95));
         }
         h += 0.04;
-        #[cfg(record)]
-        {
-            item! {
-                render_title(ui, tl!("item-upload"), Some(tl!("item-upload-sub")));
-                render_switch(ui, rr, t, &mut self.upload_btn, config.upload_record);
-            }
-            item! {
-                render_title(ui, tl!("item-upload-consent"), None);
-                self.upload_consent_btn.render_text(ui, rr, t, tl!("item-upload-consent-open"), 0.5, false);
-            }
-        }
         item! {
             render_title(ui, tl!("item-history"), Some(tl!("item-history-sub")));
             self.history_btn.render_text(ui, rr, t, tl!("item-history-open"), 0.5, false);
@@ -1849,140 +1978,458 @@ impl ChartList {
     }
 }
 
+fn export_metadata() -> String {
+    format!(
+        "Phira {}\nos={} arch={}\ntime={}\nexport=manual\n",
+        env!("VERSION_STRING"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        chrono::Local::now().to_rfc3339(),
+    )
+}
+
+fn export_logs(config: ExportConfig, manager: Option<Arc<LogManager>>) -> Result<()> {
+    let metadata = export_metadata();
+    let result = manager
+        .ok_or_else(|| anyhow!("log manager is unavailable"))
+        .and_then(|manager| manager.write_zip(config.file, &metadata).map_err(Into::into));
+    if result.is_err() {
+        if let Err(error) = (config.deleter)() {
+            tracing::warn!("failed to delete incomplete log export: {error}");
+        }
+    }
+    result
+}
+
 struct DebugList {
+    tools: [DRectButton; 4],
+    next_page: Option<NextPage>,
+    sections: [DRectButton; 3],
+    section_open: [bool; 3],
     chart_debug_btn: DRectButton,
     chart_debug_line_btn: DRectButton,
     chart_debug_note_btn: DRectButton,
+    legacy_hold_btn: DRectButton,
+    #[cfg(target_os = "android")]
+    rpen_software_btn: DRectButton,
     touch_debug_btn: DRectButton,
-    touch_color_btn: RectButton,
+    touch_color_btn: DRectButton,
+    touch_color_reset: DRectButton,
+    picker: Option<ColorPicker>,
+    dirty: bool,
     touch_alpha_slider: Slider,
     touch_size_slider: Slider,
     show_fps_btn: DRectButton,
+    fps_position_btn: DRectButton,
+    log_storage_btn: ChooseButton,
+    export_logs_btn: DRectButton,
+    export_requested: bool,
+    /// Give-up time (game time) for the async platform file picker.
+    export_deadline: f32,
+    /// Set on page resume while an export is pending; the pickers report no
+    /// cancellation, so an empty export slot at that point means cancelled.
+    picker_resumed: bool,
+    export_task: Option<mpsc::Receiver<Result<()>>>,
 }
+
+/// Backstop for pickers that never pause the app (split screen): give the
+/// export lock up after a bounded wait.
+const EXPORT_PICKER_TIMEOUT: f32 = 300.;
 
 impl DebugList {
     pub fn new() -> Self {
         Self {
+            tools: std::array::from_fn(|_| DRectButton::new()),
+            next_page: None,
+            sections: std::array::from_fn(|_| DRectButton::new()),
+            section_open: [true; 3],
             chart_debug_btn: DRectButton::new(),
             chart_debug_line_btn: DRectButton::new(),
             chart_debug_note_btn: DRectButton::new(),
+            legacy_hold_btn: DRectButton::new(),
+            #[cfg(target_os = "android")]
+            rpen_software_btn: DRectButton::new(),
             touch_debug_btn: DRectButton::new(),
-            touch_color_btn: RectButton::new(),
+            touch_color_btn: DRectButton::new(),
+            touch_color_reset: DRectButton::new(),
+            picker: None,
+            dirty: false,
             touch_alpha_slider: Slider::new(0.05..1.0, 0.05),
             touch_size_slider: Slider::new(0.01..0.15, 0.005),
             show_fps_btn: DRectButton::new(),
+            fps_position_btn: DRectButton::new(),
+            log_storage_btn: ChooseButton::new()
+                .with_options(LOG_STORAGE_LIMITS_MIB.iter().map(|mib| format!("{mib} MiB")).collect())
+                .with_selected(LOG_STORAGE_LIMITS_MIB.iter().position(|&mib| mib == get_data().config.log_storage_mib()).unwrap())
+                .with_compact_popup(),
+            export_logs_btn: DRectButton::new(),
+            export_requested: false,
+            export_deadline: 0.,
+            picker_resumed: false,
+            export_task: None,
+        }
+    }
+
+    /// True while a log export is waiting for the (async, platform) file
+    /// picker or compressing in the background thread.
+    pub fn export_busy(&self) -> bool {
+        self.export_requested || self.export_task.is_some()
+    }
+
+    pub fn on_page_resume(&mut self) {
+        if self.export_requested {
+            self.picker_resumed = true;
         }
     }
 
     pub fn top_touch(&mut self, _touch: &Touch, _t: f32) -> bool {
-        false
+        if let Some(picker) = &mut self.picker {
+            if let Some(action) = picker.touch(_touch, _t) {
+                if let ColorAction::Apply(Some(color)) = action {
+                    get_data_mut().config.touch_point_color = color;
+                    self.dirty = true;
+                }
+                self.picker = None;
+            }
+            return true;
+        }
+        self.log_storage_btn.top_touch(_touch, _t)
     }
 
     pub fn touch(&mut self, touch: &Touch, t: f32) -> Result<Option<bool>> {
+        for (i, b) in self.tools.iter_mut().enumerate() {
+            if b.touch(touch, t) {
+                self.next_page = Some(match i {
+                    0 => NextPage::Overlay(Box::new(crate::page::tools::ToolsPage::new())),
+                    1 => NextPage::Overlay(Box::new(crate::page::RenderPage::new())),
+                    2 => NextPage::Overlay(Box::new(crate::editor::EditorPage::new())),
+                    _ => NextPage::Overlay(Box::new(super::hotkeys::HotkeyPage::new())),
+                });
+                return Ok(Some(false));
+            }
+        }
+        for (index, button) in self.sections.iter_mut().enumerate() {
+            if button.touch(touch, t) {
+                self.section_open[index] ^= true;
+                return Ok(Some(false));
+            }
+        }
+        if self.log_storage_btn.touch(touch, t) {
+            return Ok(Some(false));
+        }
+        if self.export_logs_btn.touch(touch, t) {
+            let name = format!("phira-logs-{}.zip", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+            self.export_requested = request_export(name);
+            self.export_deadline = t + EXPORT_PICKER_TIMEOUT;
+            return Ok(Some(false));
+        }
         let data = get_data_mut();
         let config = &mut data.config;
-        if self.chart_debug_btn.touch(touch, t) {
+        if self.section_open[0] && self.chart_debug_btn.touch(touch, t) {
             config.chart_debug ^= true;
             return Ok(Some(true));
         }
-        if self.chart_debug_line_btn.touch(touch, t) {
+        if self.section_open[0] && self.chart_debug_line_btn.touch(touch, t) {
             config.chart_debug_line ^= true;
             return Ok(Some(true));
         }
-        if self.chart_debug_note_btn.touch(touch, t) {
+        if self.section_open[0] && self.chart_debug_note_btn.touch(touch, t) {
             config.chart_debug_note ^= true;
             return Ok(Some(true));
         }
-        if self.show_fps_btn.touch(touch, t) {
+        if self.section_open[0] && self.legacy_hold_btn.touch(touch, t) {
+            config.legacy_hold_rendering ^= true;
+            return Ok(Some(true));
+        }
+        #[cfg(target_os = "android")]
+        if self.section_open[0] && self.rpen_software_btn.touch(touch, t) {
+            config.rpen_software_rendering ^= true;
+            return Ok(Some(true));
+        }
+        if self.section_open[1] && self.fps_position_btn.touch(touch, t) {
+            config.fps_position = (config.fps_position.min(5) + 1) % 6;
+            prpr::ui::FPS_POSITION.store(config.fps_position as u32, Ordering::Relaxed);
+            return Ok(Some(true));
+        }
+        if self.section_open[1] && self.show_fps_btn.touch(touch, t) {
             config.show_fps ^= true;
-            // 左下角帧率由 prpr 的全局覆盖层绘制，这里同步开关。
+            // 帧率由 prpr 的全局覆盖层绘制，这里同步开关。
             prpr::ui::SHOW_FPS.store(config.show_fps, Ordering::Relaxed);
             return Ok(Some(true));
         }
-        if self.touch_debug_btn.touch(touch, t) {
+        if self.section_open[2] && self.touch_debug_btn.touch(touch, t) {
             config.touch_debug ^= true;
             return Ok(Some(true));
         }
-        if self.touch_color_btn.touch(touch) {
-            let idx = TOUCH_POINT_COLORS
-                .iter()
-                .position(|it| *it == config.touch_point_color)
-                .unwrap_or(0);
-            config.touch_point_color = TOUCH_POINT_COLORS[(idx + 1) % TOUCH_POINT_COLORS.len()];
+        if self.section_open[2] && self.touch_color_btn.touch(touch, t) {
+            self.picker = Some(ColorPicker::new(
+                tl!("item-touch-color").into_owned(),
+                Some(config.touch_point_color),
+                Some(prpr::config::Config::default().touch_point_color),
+                0,
+            ));
+            return Ok(Some(false));
+        }
+        if self.section_open[2] && self.touch_color_reset.touch(touch, t) {
+            config.touch_point_color = prpr::config::Config::default().touch_point_color;
             return Ok(Some(true));
         }
-        if let wt @ Some(_) = self.touch_alpha_slider.touch(touch, t, &mut config.touch_point_alpha) {
+        if let wt @ Some(_) = self.section_open[2]
+            .then(|| self.touch_alpha_slider.touch(touch, t, &mut config.touch_point_alpha))
+            .flatten()
+        {
             return Ok(wt);
         }
-        if let wt @ Some(_) = self.touch_size_slider.touch(touch, t, &mut config.touch_point_size) {
+        if let wt @ Some(_) = self.section_open[2]
+            .then(|| self.touch_size_slider.touch(touch, t, &mut config.touch_point_size))
+            .flatten()
+        {
             return Ok(wt);
         }
         Ok(None)
     }
 
-    pub fn update(&mut self, _t: f32) -> Result<bool> {
+    pub fn update(&mut self, t: f32) -> Result<bool> {
+        if let Some(picker) = &mut self.picker {
+            picker.update();
+        }
+        self.log_storage_btn.update(t);
+        if self.log_storage_btn.changed() {
+            let limit = LOG_STORAGE_LIMITS_MIB[self.log_storage_btn.selected()];
+            get_data_mut().config.log_storage_mib = limit;
+            crate::apply_log_storage_limit(limit);
+            return Ok(true);
+        }
+        let saved = get_data().config.log_storage_mib();
+        self.log_storage_btn.set_selected(LOG_STORAGE_LIMITS_MIB.iter().position(|&mib| mib == saved).unwrap());
+        if std::mem::take(&mut self.dirty) {
+            return Ok(true);
+        }
         Ok(false)
+    }
+
+    fn update_log_export(&mut self, t: f32) {
+        if self.picker_resumed {
+            self.picker_resumed = false;
+            // The pickers report no cancellation. After resuming from the
+            // fullscreen picker, an empty slot means it was dismissed without
+            // a file (Android delivers the fd before onResume).
+            if self.export_requested && !export_pending() {
+                self.export_requested = false;
+            }
+        }
+        if self.export_requested {
+            if let Some(config) = take_export() {
+                self.export_requested = false;
+                match config {
+                    Ok(config) => {
+                        let manager = log::manager();
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(export_logs(config, manager));
+                        });
+                        self.export_task = Some(rx);
+                    }
+                    Err(error) => show_error(anyhow::Error::new(error).context(tl!("log-export-failed"))),
+                }
+            } else if t > self.export_deadline {
+                self.export_requested = false;
+            }
+        }
+        if let Some(task) = &self.export_task {
+            match task.try_recv() {
+                Ok(result) => {
+                    self.export_task = None;
+                    match result {
+                        Ok(()) => resolve_export(),
+                        Err(error) => show_error(error.context(tl!("log-export-failed"))),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.export_task = None;
+                    show_error(anyhow!("log export thread disconnected").context(tl!("log-export-failed")));
+                }
+            }
+        }
+    }
+
+    pub fn render_top(&mut self, ui: &mut Ui, t: f32) {
+        self.log_storage_btn.render_top(ui, t, 1.);
+        if let Some(picker) = &mut self.picker {
+            picker.render(ui, t);
+        }
     }
 
     pub fn render(&mut self, ui: &mut Ui, r: Rect, t: f32) -> (f32, f32) {
         let w = r.w;
         let mut h = 0.;
         macro_rules! item {
-            ($($b:tt)*) => {{
-                $($b)*
-                ui.dy(item_row_h());
-                h += item_row_h();
-            }}
+            ($($b:tt)*) => { render_setting_row!(ui, h, (w - 0.48).min(1.2); $($b)*) };
         }
         let rr = right_rect(w);
 
+        for (i, label) in ["问题诊断", "谱面渲染", "制谱工作台", "热键管理"].iter().enumerate() {
+            search::focus(ui, label);
+            render_title(ui, *label, None, (w - 0.48).min(1.2));
+            self.tools[i].render_text(ui, rr, t, "打开", 0.4, false);
+            ui.dy(item_row_h());
+            h += item_row_h();
+        }
         let data = get_data();
         let config = &data.config;
-        item! {
-            render_title(ui, tl!("item-chart-debug"), Some(tl!("item-chart-debug-sub")));
-            render_switch(ui, rr, t, &mut self.chart_debug_btn, config.chart_debug);
+        self.sections[0].render_text(
+            ui,
+            Rect::new(0.04, 0.005, w - 0.08, 0.085),
+            t,
+            format!("{}  {}", if self.section_open[0] { "−" } else { "+" }, tl!("practice-debug-display")),
+            0.4,
+            false,
+        );
+        ui.dy(0.11);
+        h += 0.11;
+        if self.section_open[0] {
+            item! {
+                render_title(ui, tl!("item-chart-debug"), Some(tl!("item-chart-debug-sub")));
+                render_switch(ui, rr, t, &mut self.chart_debug_btn, config.chart_debug);
+            }
+            item! {
+                render_title(ui, tl!("item-debug-line"), Some(tl!("item-debug-line-sub")));
+                render_switch(ui, rr, t, &mut self.chart_debug_line_btn, config.chart_debug_line);
+            }
+            item! {
+                render_title(ui, tl!("item-debug-note"), Some(tl!("item-debug-note-sub")));
+                render_switch(ui, rr, t, &mut self.chart_debug_note_btn, config.chart_debug_note);
+            }
+            item! {
+                render_title(ui, tl!("item-legacy-hold"), Some(tl!("item-legacy-hold-sub")));
+                render_switch(ui, rr, t, &mut self.legacy_hold_btn, config.legacy_hold_rendering);
+            }
+            #[cfg(target_os = "android")]
+            item! {
+                render_title(ui, tl!("item-rpen-software"), Some(tl!("item-rpen-software-sub")));
+                render_switch(ui, rr, t, &mut self.rpen_software_btn, config.rpen_software_rendering);
+            }
+        }
+        self.sections[1].render_text(
+            ui,
+            Rect::new(0.04, 0.005, w - 0.08, 0.085),
+            t,
+            format!("{}  {}", if self.section_open[1] { "−" } else { "+" }, tl!("practice-debug-performance")),
+            0.4,
+            false,
+        );
+        ui.dy(0.11);
+        h += 0.11;
+        if self.section_open[1] {
+            item! {
+                render_title(ui, tl!("item-show-fps"), Some(tl!("item-show-fps-sub")));
+                render_switch(ui, rr, t, &mut self.show_fps_btn, config.show_fps);
+            }
+            item! {
+                render_title(ui, tl!("item-fps-position"), None);
+                let names = ["fps-top-center", "fps-bottom-center", "fps-top-left", "fps-top-right", "fps-bottom-left", "fps-bottom-right"];
+                self.fps_position_btn.render_text(ui, rr, t, tl!(names[config.fps_position.min(5) as usize]), 0.4, false);
+            }
+        }
+        self.sections[2].render_text(
+            ui,
+            Rect::new(0.04, 0.005, w - 0.08, 0.085),
+            t,
+            format!("{}  {}", if self.section_open[2] { "−" } else { "+" }, tl!("practice-debug-input")),
+            0.4,
+            false,
+        );
+        ui.dy(0.11);
+        h += 0.11;
+        if self.section_open[2] {
+            item! {
+                render_title(ui, tl!("item-touch-debug"), Some(tl!("item-touch-debug-sub")));
+                render_switch(ui, rr, t, &mut self.touch_debug_btn, config.touch_debug);
+            }
+            item! {
+                render_title(ui, tl!("item-touch-color"), Some(tl!("item-touch-color-sub")));
+                let swatch = Rect::new(rr.x - 0.29, rr.y, 0.26, rr.h);
+                self.touch_color_btn.render_text(ui, swatch, t, format!("#{:06X}", config.touch_point_color), 0.36, false);
+                ui.fill_path(&Rect::new(swatch.x - 0.045, swatch.y + 0.025, 0.03, 0.05).rounded(0.005), Color::from_hex_rgb(config.touch_point_color));
+                self.touch_color_reset.render_text(ui, rr, t, tl!("color-reset"), 0.34, false);
+            }
+            item! {
+                render_title(ui, tl!("item-touch-alpha"), None);
+                self.touch_alpha_slider
+                    .render(ui, rr, t, config.touch_point_alpha, format!("{:.2}", config.touch_point_alpha));
+            }
+            item! {
+                render_title(ui, tl!("item-touch-size"), None);
+                self.touch_size_slider
+                    .render(ui, rr, t, config.touch_point_size, format!("{:.3}", config.touch_point_size));
+            }
         }
         item! {
-            render_title(ui, tl!("item-debug-line"), Some(tl!("item-debug-line-sub")));
-            render_switch(ui, rr, t, &mut self.chart_debug_line_btn, config.chart_debug_line);
+            render_title(ui, tl!("item-log-storage"), Some(tl!("item-log-storage-sub")));
+            self.log_storage_btn.render(ui, rr, t);
         }
         item! {
-            render_title(ui, tl!("item-debug-note"), Some(tl!("item-debug-note-sub")));
-            render_switch(ui, rr, t, &mut self.chart_debug_note_btn, config.chart_debug_note);
-        }
-        item! {
-            render_title(ui, tl!("item-show-fps"), Some(tl!("item-show-fps-sub")));
-            render_switch(ui, rr, t, &mut self.show_fps_btn, config.show_fps);
-        }
-        item! {
-            render_title(ui, tl!("item-touch-debug"), Some(tl!("item-touch-debug-sub")));
-            render_switch(ui, rr, t, &mut self.touch_debug_btn, config.touch_debug);
-        }
-        item! {
-            render_title(ui, tl!("item-touch-color"), Some(tl!("item-touch-color-sub")));
-            let r = rr.feather(-0.01);
-            self.touch_color_btn.set(ui, r);
-            let c = Color::from_hex_rgb(config.touch_point_color);
-            ui.fill_path(&r.rounded(0.01), c);
-            let lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-            ui.text(format!("#{:06X}", config.touch_point_color))
-                .pos(r.center().x, r.center().y)
-                .anchor(0.5, 0.5)
-                .no_baseline()
-                .size(0.45)
-                .color(if lum > 0.55 { BLACK } else { WHITE })
-                .draw();
-        }
-        item! {
-            render_title(ui, tl!("item-touch-alpha"), None);
-            self.touch_alpha_slider
-                .render(ui, rr, t, config.touch_point_alpha, format!("{:.2}", config.touch_point_alpha));
-        }
-        item! {
-            render_title(ui, tl!("item-touch-size"), None);
-            self.touch_size_slider
-                .render(ui, rr, t, config.touch_point_size, format!("{:.3}", config.touch_point_size));
+            render_title(ui, tl!("item-export-logs"), Some(tl!("item-export-logs-sub")));
+            self.export_logs_btn.render_text(ui, rr, t, tl!("item-export-logs-button"), 0.5, true);
         }
         (w, h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manual_log_export_includes_recent_logs_without_a_crash() {
+        use std::{fs::File, io::Read, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(prpr::log::LogManager::new(dir.path().join("logs")).unwrap());
+        let today = chrono::Local::now().date_naive();
+        manager.append_line("latest diagnostic message").unwrap();
+        std::fs::write(manager.path_for_date(today - chrono::Duration::days(6)), "earlier diagnostic message\n").unwrap();
+        std::fs::write(manager.path_for_date(today - chrono::Duration::days(7)), "expired diagnostic message\n").unwrap();
+        let output_path = dir.path().join("logs.zip");
+        let config = super::ExportConfig {
+            file: File::create(&output_path).unwrap(),
+            deleter: Box::new(|| panic!("a successful export must be kept")),
+        };
+
+        super::export_logs(config, Some(manager)).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(output_path).unwrap()).unwrap();
+        // The active file is named after the UTC date, so check the in-memory
+        // tail instead of guessing the file name.
+        let mut tail = String::new();
+        archive.by_name("log-tail.txt").unwrap().read_to_string(&mut tail).unwrap();
+        assert!(tail.contains("latest diagnostic message"));
+        assert!(archive.by_name(&format!("phira.{}.log", today - chrono::Duration::days(6))).is_ok());
+        assert!(archive.by_name(&format!("phira.{}.log", today - chrono::Duration::days(7))).is_err());
+        let mut metadata = String::new();
+        archive.by_name("crash.txt").unwrap().read_to_string(&mut metadata).unwrap();
+        assert!(metadata.contains("export=manual"));
+        assert_eq!(archive.len(), 4);
+    }
+
+    #[test]
+    fn failed_manual_log_export_removes_the_incomplete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_path = dir.path().join("logs.zip");
+        let delete_path = output_path.clone();
+        let config = super::ExportConfig {
+            file: std::fs::File::create(&output_path).unwrap(),
+            deleter: Box::new(move || std::fs::remove_file(delete_path)),
+        };
+
+        assert!(super::export_logs(config, None).is_err());
+        assert!(!output_path.exists());
+    }
+
+    #[test]
+    fn manual_log_export_metadata_uses_the_injected_version_string() {
+        let metadata = super::export_metadata();
+
+        assert!(metadata.starts_with(&format!("Phira {}\n", env!("VERSION_STRING"))));
+        assert!(!metadata.contains("GIT_HASH"));
     }
 }

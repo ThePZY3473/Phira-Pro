@@ -28,6 +28,8 @@ item-limit-good = Good aralığı
 item-limit-bad = Bad aralığı
 item-hp-mode = Can barı
 item-hp-mode-sub = Bar 0'a ulaştığında oyun biter
+item-hp-disable-healing = Can yenilemesini kapat
+item-hp-disable-healing-sub = Can barı modunda notalara doğru vurmak canı yenilemez
 item-hp-amount = Hasar çarpanı
 item-hp-width = Bar uzunluğu
 item-auto-retry = Otomatik tekrar
@@ -69,11 +71,20 @@ item-note-size = Nota boyutu
 item-chart-debug = Ritim haritası hata ayıklama modu
 item-chart-debug-sub = Çizgi numarasını ve oryantasyonunu göster
 item-show-fps = FPS göster
-item-show-fps-sub = Geçerli kare hızını sol altta göster
+item-show-fps-sub = Show the current framerate at your chosen position
 item-touch-debug = Dokunma hata ayıklama modu
 item-touch-debug-sub = Dokunulan noktaları göster.
+item-export-logs = Günlükleri dışa aktar
+item-export-logs-sub = Sorun bildirmek için son yedi günün günlüklerini ZIP arşivi olarak dışa aktarın.
+item-export-logs-button = Dışa aktar
+log-exporting = Günlükler dışa aktarılıyor…
+log-export-failed = Günlükler dışa aktarılamadı
 
 load-cali-failed = Ses yüklenemedi
+
+item-refresh-rate = Ekran yenileme hızı
+item-refresh-rate-sub = İstenen ekran yenileme hızını seçin
+item-refresh-rate-max = Maks.: { $rate } Hz
 
 about-content =
   Phira Pro v{ $version }
@@ -121,22 +132,21 @@ about-content =
 
   Ve daha birçok gönüllü chart incelemecisi. Tam liste için https://phira.moe/staff adresine bakın
 item-drag-protect = Sarı koruması
-item-drag-protect-sub = Dokunma artık üst üste binen sarı nota tarafından yenmiyor
+item-drag-protect-sub = Tap / Hold erken taraftayken mevcut zamana en az 10ms daha yakın sarı nota, nota başına bir dokunuşu yakalar
 item-flick-protect = Kırmızı koruması
-item-flick-protect-sub = Dokunma artık üst üste binen kırmızı nota tarafından yenmiyor
+item-flick-protect-sub = Tap / Hold erken taraftayken en az 10ms daha yakın kırmızı nota tekrarlanan dokunuşları yakalayabilir; dokunmak kırmızı notayı değerlendirmez
 item-combo-text = Combo metni
 item-combo-text-sub = Combo sayacının altında gösterilen metin (en fazla 16 karakter)
 combo-text-default = Varsayılan
-item-late-leniency = Geç toleransı
-item-late-leniency-sub = Geç vuruşlardan bu kadar düşülür; 0 = erken ile tam simetrik
+item-late-leniency = Girdi gecikmesi telafisi
+item-late-leniency-sub = Yargılamadan önce cihaz gecikmesini girdi zamanından çıkarır
 item-judge-chart = Yargı dağılımı
 item-judge-chart-sub = Sonuç ekranına zamanlama dağılımı çizer (erken → geç)
-item-hp-scale = Can barı çarpanı
+item-hp-capacity = Azami can
+item-hp-failure-effect = Can bitiş efekti
+hp-failure-red-flash = Phigros efekti
+hp-failure-slowdown = Phira Pro efekti
 item-hp-color = Can barı rengi
-item-upload = Skor yükle
-item-upload-sub = Bu sürümde gönderme kanalı yok, bu yüzden anahtarın etkisi yok: skorlar cihazda kalır
-item-upload-consent = Yükleme onayı
-item-upload-consent-open = Görüntüle
 item-history = Skor geçmişi
 item-history-sub = Her oyun yerel olarak kaydedilir: liste / eğilim / PB karşılaştırması / yargı dağılımı / içe ve dışa aktarma
 item-history-open = Aç
@@ -153,10 +163,6 @@ font-reset-btn = Sıfırla
 font-imported = Yazı tipi içe aktarıldı; uygulamayı yeniden başlatın
 font-import-failed = Yazı tipi içe aktarılamadı
 font-reset-done = Yerleşik yazı tipine dönüldü; uygulamayı yeniden başlatın
-upload-consent-title = Skor yükleme: onay ve sorumluluk reddi
-upload-consent-accept = Okudum ve kabul ediyorum
-upload-consent-deny = Kabul etmiyorum
-upload-consent-text = Bu sürümün skorları hiçbir sunucuya gönderilmez ve yalnızca bu cihazda saklanır. Bu seçenek açıldığında yüklenen içerik yalnızca bu oyunun sonucudur (harita ID'si, skor / isabet / yargılar, harita sürümü zaman damgası, hesap kimlik bilgileri) - cihaz bilgisi veya başka dosya içermez; ve yalnızca yargı ile oynanışı değiştirilmemiş oyunlar sayılır - otomatik oynatma, tam ekran yargı, katı yargı, yargı aralığı ayarı, geç basma toleransı, sarı / kırmızı koruma, Hold son yargısı, HP çarpanı, hız düşürme veya klavye modundan herhangi biri açıksa reddedilir. Çevrimiçi maçlar adalet için bu seçenekleri resmî varsayılanlara zorlar. Bu sürüm resmî değildir ve TeamFlos / Phira ile ilgisi yoktur; sonuçlar resmî istemciden farklıysa sorumluluk kullanıcıya aittir.
 item-blacklist = Oyuncu engelli listesi
 item-blacklist-sub = Bu Phira kimliklerini cihazdaki tüm sıralamalardan ve kullanıcı listelerinden gizle
 item-blacklist-open = Yönet
@@ -182,7 +188,7 @@ transfer-done = İçe aktarma tamam ({ $charts } bölüm, { $respacks } kaplama,
 transfer-unsupported = Bu platformda henüz desteklenmiyor
 transfer-failed = İşlem başarısız
 backup-label = Yedekle ve geri yükle
-backup-desc = Yedekleme tüm veri klasörünü zip olarak paketler. Geri yükleme aynı adlı dosyaların üzerine yazar (yeniden başlatma gerekir).
+backup-desc = Verileri ZIP olarak yedekleyin. Geri yüklemeden önce içeriği ve aynı adlı dosyaların nasıl işleneceğini seçin. Ayarlar geri yüklendikten sonra yeniden başlatın.
 backup-create = Dosyaya yedekle
 backup-restore = Yedekten geri yükle
 backup-created = Yedekleme tamam: { $count } dosya
@@ -199,7 +205,7 @@ item-status-url-sub = Ayarlardaki "Sunucu durumu" düğmesinin açtığı adres.
 item-web-url = Web adresi
 
 item-touch-color = Dokunma Noktası Rengi
-item-touch-color-sub = Hata ayıklama dokunma noktalarının rengini değiştirmek için dokunun
+item-touch-color-sub = Open the palette to choose any touch color
 item-touch-alpha = Dokunma Noktası Opaklığı
 item-touch-size = Dokunma Noktası Boyutu
 item-reset-settings = Tüm Ayarları Sıfırla
@@ -214,7 +220,7 @@ reset-settings-confirm = Onayla
 item-flow-speed = Not Akış Hızı
 item-flow-speed-sub = Yalnızca notların kayma hızını değiştirir; müzik ve perdesi aynı kalır. Skor yüklenemez.
 item-fade-strength = Belirme/Kaybolma Gücü
-item-fade-strength-sub = Notların belirme/kaybolma yüksekliği. 0 = resmî davranış.
+item-fade-strength-sub = Opaque cover height: 10% to 90% of the playfield. Customize its color or cropped image under Experience.
 aspect-official = Resmî
 item-custom-aspect = Özel Oyun Ekran Oranı
 item-custom-aspect-sub = Müzikte kayıtlı oranı geçersiz kılar
@@ -227,8 +233,10 @@ item-offset-indicator-sub = Oyunda erken/geç sapma çubuğunu gösterir
 item-app-icon = Uygulama Simgesi
 item-app-icon-sub = Uygulama simgesini değiştir. *Yeniden başlatınca etkin olur*
 item-app-icon-reset = Simgeyi sıfırla
-item-app-bg = Arka Plan
-item-app-bg-sub = Ana ekran arka planını değiştir
+item-app-bg = Arka plan resmi veya videosu
+item-app-bg-sub = Ana menü arka planını değiştir. Videolar sessiz olarak döngüde oynatılır.
+item-app-bg-crossfade = Arka plan videosunda yumuşak geçiş
+item-app-bg-crossfade-sub = Videonun sonunu sonraki döngünün başlangıcıyla harmanlar
 item-app-bg-reset = Arka planı sıfırla
 item-appearance-import-sub = Ana ekranın sol alt köşesindeki illüstrasyon (saydam PNG önerilir)
 item-appearance-reset = İllüstrasyonu sıfırla
@@ -236,6 +244,11 @@ item-app-icon-imported = Simge içe aktarıldı - uygulamak için yeniden başla
 item-app-icon-reset-done = Varsayılan simge geri yüklendi - yeniden başlatın
 item-app-bg-imported = Arka plan içe aktarıldı
 item-app-bg-reset-done = Varsayılan arka plan geri yüklendi
+item-app-bgm = Arka plan müziği
+item-app-bgm-sub = Ana ekran arka plan müziğini değiştir
+item-app-bgm-reset = Arka plan müziğini sıfırla
+item-app-bgm-imported = Arka plan müziği içe aktarıldı
+item-app-bgm-reset-done = Varsayılan arka plan müziği geri yüklendi
 item-appearance-reset-done = Varsayılan illüstrasyon geri yüklendi
 
 migrate-label = Oynadığım Haritaları İçe Aktar
@@ -258,12 +271,69 @@ migrate-need-login = Önce resmî sunucuya giriş yapın
 migrate-enumerating = Haritalar listeleniyor ({ $pages } sayfa)...
 migrate-checking = Skorların kontrol ediliyor { $done }/{ $total }...
 
-item-pro-api-url = Pro Sunucu Adresi
-item-pro-api-url-sub = Phira Pro: skorlar buraya da yüklenir ve sıralamalar resmî ile Pro kayıtlarını birleştirir; boş bırakırsanız Pro özellikleri kapanır
-item-pro-api-url-off = Kapalı (yalnızca resmî)
-
 chart-import-label = Haritaları Toplu İçe Aktar
 chart-import-desc = Resmî istemcinin toplu dışa aktarımıyla oluşan zip'i içe aktarır (tek paket de olur); içe aktarılan haritalar yerel kitaplığında hemen görünür
 chart-import-btn = Dosya seç ve içe aktar
 item-block-simple = Basit blok alanları
 item-block-simple-sub = Yalnızca yarı saydam alanlar; gürültü, dokunma efektleri ve müzik filtresi kapalı. Yargılama değişmez.
+
+experience = Experience
+font-display-size = Font display size
+font-smallest = Smallest · 80%
+font-smaller = Smaller · 90%
+font-medium = Medium · 100%
+font-larger = Larger · 110%
+font-largest = Largest · 120%
+theoretical-score = Theoretical score
+theoretical-score-sub = Gameplay and results: +1 per Perfect+. Stored and uploaded scores stay unchanged.
+uniform-loudness = Match music loudness
+uniform-loudness-sub = Match menu, preview and gameplay levels with peak headroom. SFX remain independent.
+uniform-level = Unified music volume
+fixed-background = Fixed background dimming
+background-dim = Background dimming · 0.00–1.00
+background-invalid = Enter a finite number between 0.00 and 1.00.
+upper-cover-color = Upper cover color
+lower-cover-color = Lower cover color
+upper-cover-image = Upper cover image
+lower-cover-image = Lower cover image
+cover-import = Import image
+cover-reset = Restore black cover
+cover-editor = Cover editor
+cover-crop-help = Drag to position · Zoom to crop · Dashed: minimum · Solid: maximum
+cover-cancel = Cancel
+cover-apply = Apply
+
+item-shader-pre-render = Shader pre-rendering
+item-shader-pre-render-sub = Warms shaders and caches static block masks while loading. Slower loading; frame-rate gains vary with the chart.
+
+item-fps-position = FPS position
+fps-top-center = Top center
+fps-bottom-center = Bottom center
+fps-top-left = Top left
+fps-top-right = Top right
+fps-bottom-left = Bottom left
+fps-bottom-right = Bottom right
+
+plugins-settings = Plugins
+plugins-settings-sub = Import, enable and configure plugins
+preset-colors = Judgement colors
+preset-colors-sub = Choose any color with the palette; reset follows resource-pack colors
+preset-color-default = Resource pack
+
+item-desktop-fps = Frame rate limit
+item-desktop-fps-sub = Applies immediately; follows display refresh rate by default
+item-desktop-fps-auto = Follow display
+
+color-original = Original
+color-current = Current
+color-reset = Reset
+color-reset-all = Reset all
+color-invalid = Enter six hexadecimal digits, e.g. #12AB34
+color-rgb-invalid = Enter an integer from 0 to 255
+color-current-default = Current (default)
+
+practice-debug-display = Diagnostic display
+practice-debug-performance = Frame rate
+practice-debug-input = Touch visualization
+
+item-fps-unlimited = Sınırsız

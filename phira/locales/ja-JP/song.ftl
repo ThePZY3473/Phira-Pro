@@ -1,32 +1,27 @@
-
-load-preview-failed = 曲のプレビューの読み込みに失敗しました。
-load-charts-failed = ビートマップの読み込みに失敗しました。
-
-load-chart-failed = ビートマップの読み込みに失敗しました。
-
+load-preview-failed = 楽曲の試聴音源を読み込めませんでした
+load-charts-failed = 譜面一覧を読み込めませんでした
+load-chart-failed = 譜面を読み込めませんでした
 dl-cancel = キャンセル
 dl-status-fetch = 情報を取得する
 dl-status-song = 楽曲をダウンロード中
-dl-status-chart = ダウンロード中のチャート
+dl-status-chart = ダウンロード中の譜面
 dl-status-extract = 抽出中
 dl-status-illustration = イラストをダウンロード中
 dl-status-assets = アセットをダウンロード中
 dl-status-saving = 保存中
 dl-failed = ダウンロードに失敗しました
 dl-success = ダウンロード成功
-
 guest = ゲスト
-
 warn-unrated = この譜面は評価されていません
 failed-to-play = オンラインモードとしてプレイするのに失敗しました
 play-cancel = キャンセル
 play-switch-to-offline = オフラインモードに切り替えます
 switched-to-offline = オフラインモードに切り替えました
-
 delete = 削除
+rate = 評価
 exercise = 練習
 offset = 補正
-
+unlock = 解放動画を再生
 edit-cancel = キャンセル
 edit-save = 保存
 edit-saving = 保存しています
@@ -34,51 +29,157 @@ edit-load-file-failed = 外部ファイルの読み込みに失敗しました
 edit-save-failed = 保存に失敗
 edit-saved = 保存しました
 edit-preview-invalid = プレビュー時間が長すぎます
-
+edit-tags = タグを編集
+edit-downloaded = ダウンロードした譜面は編集できません
+edit-overwrite = 上書き
+edit-overwrite-confirm = 外部の譜面で現在の譜面を上書きしますか？オンラインに反映するには「更新」を押してください。
+edit-overwrite-success = 上書きしました
+edit-overwrite-failed = 上書きできませんでした
 edit-upload = アップロード
+edit-update = 更新
+warn = 警告
+cancel-not-saved = まだ情報を保存していません。本当に終了しますか？
+upload-not-saved = 譜面が保存されていません。このままアップロードしますか？
 upload-login-first = ログインしてください
-upload-builtin = 元からあるビートマップはアップロードできません
+upload-builtin = 内蔵譜面はアップロードできません
 upload-rules = アップロード規定
 upload-rules-content =
-  譜面をアップロードする前に、以下のことをご確認ください:
-  1. 譜面の制作者はあなた自身である、もしくは制作者より許可を得ていること。制作者の代わりに譜面をアップロードする際は、説明等に制作者についてを記す必要があります。
-  2. あなた自身が譜面制作者なのであれば、識別が容易いアバターやIDにすることをおすすめします。あなたのアバターやIDが、自分の譜面紹介動画プラットフォーム(主にBiliBiliなど)のアバターやIDが全く異なる場合は、追加で注釈する必要があります。説明については、自分が使っている言語でお願いします。
-  3. ! 本ルールを守らないことや、譜面制作者の許可なく譜面をアップロードすることは厳しく禁じます。もし守らなかった場合、アップロードの永久バンにつながる可能性があります。;
-  4. 譜面のコンテンツ(楽曲、イラスト、文字等を含む)については中華人民共和国やその他の法律に従わなければなりません。
-uploading = アップロード中
+    譜面をアップロードする前に、以下のことをご確認ください:
+    1. 譜面の制作者はあなた自身である、もしくは制作者より許可を得ていること。制作者の代わりに譜面をアップロードする際は、説明等に制作者についてを記す必要があります。
+    2. あなた自身が譜面制作者なのであれば、識別が容易いアバターやIDにすることをおすすめします。あなたのアバターやIDが、自分の譜面紹介動画プラットフォーム(主にBiliBiliなど)のアバターやIDが全く異なる場合は、追加で注釈する必要があります。説明については、自分が使っている言語でお願いします。
+    3. ! 本ルールを守らないことや、譜面制作者の許可なく譜面をアップロードすることは厳しく禁じます。もし守らなかった場合、アップロードの永久バンにつながる可能性があります。;
+    4. 譜面のコンテンツ(楽曲、イラスト、文字等を含む)については中華人民共和国やその他の法律に従わなければなりません。
+    5. 本事項の最終的な解釈権はTeamFlosに帰属します。
+uploading = アップロード中…
 upload-chart-failed = 譜面のアップロードに失敗しました
 upload-success = アップロードに成功しました！ レビューをお待ちください。
 upload-failed = アップロード失敗
-
+upload-confirm-clear-ldb = サーバー上の譜面と内容が異なります。アップロードするとこの譜面のランキングがリセットされます。続行しますか？
 ldb = リーダーボード
 ldb-load-failed = リーダーボードの読み込みに失敗
 ldb-no-rank = なし
-
-mods = Mods
+ldb-score = スコア
+ldb-std = 精度
+info-name = 名前
+info-composer = 作曲者
+info-charter = 譜面制作者
+info-difficulty = 難易度
+info-desc = 詳細情報
+info-collaborators = 合作者
+info-rating = 評価スコア
+info-type = タイプ
+info-tags = タグ
+collab-autocomplete-title = 合作者補完
+collab-autocomplete-content = ユーザー ID が設定されていない共同制作者（{ $mentions }）の ID を自動入力しますか？
+collab-autocomplete-failed = 「@{ $name }」を解析できません: ユーザーが存在しないか、一致するものが複数あります。
+collab-autocomplete-done = 合作者を補完しました
+reviewed = レビュー済み
+unreviewed = 未レビュー
+review-approve = 審査
+review-approve-confirm = この譜面を審査に出しますか？この操作は取り消せません。
+review-deny = 拒否
+review-del = オンラインで削除
+review-approved = 承認されました
+review-passed = 承認されました。譜面は審査済みです
+review-denied = 拒否されました
+review-deleted = 削除しました
+review-action-failed = 監査操作が失敗しました
+review-doing = 操作を実行中
+review-not-loaded = 情報の読み込みが完了していません。しばらくお待ちください
+review-edit-tags = タグを編集
+review-edit-tags-failed = タグの編集に失敗しました
+review-edit-tags-done = タグが更新されました
+mods = プレイ MOD
 mods-autoplay = オートプレイ
 mods-autoplay-sub = これを有効にすると、リザルトの記録が無効になります
+flash-autoplay-unrated = オートプレイが有効です。このプレイのスコアは送信されず、判定設定には初期値が使われます。
 mods-flip-x = ミラー
-mods-flip-x-sub = X軸に沿って譜面を反転させます
+mods-flip-x-sub = 譜面を左右反転します。
 mods-fade-in = フェードイン
-mods-fade-in-sub = ノーツが判定線に近づくと現れるようにします
+mods-fade-in-sub = 判定ラインに近づくとノーツが現れます。
 mods-fade-out = フェードアウト
-mods-fade-out-sub = ノーツが判定線に近づくと消えるようにします
+mods-fade-out-sub = 判定ラインに近づくとノーツが消えます。
 mods-nightcore = ナイトコア
-mods-nightcore-sub = より高速で譜面をプレイします
+mods-nightcore-sub = 通常より速い再生速度でプレイします。
 mods-rainbow = レインボー
 mods-rainbow-sub = ゲームを *少しだけ* カラフルにします
-mods-strict-judge = 厳格判定モード
-mods-strict-judge-sub = すべての判定幅を半分にする
+mods-instant-death-ap = AP縛り
+mods-instant-death-ap-sub = Perfect判定以外を取った時点で即失敗します
+mods-instant-death-fc = FC縛り
+mods-instant-death-fc-sub = コンボが途切れた時点で即失敗します
+mods-no-shader = シェーダーなし
+mods-no-shader-sub = シェーダー効果を無効にします。※このModを有効にするとスコアをアップロードできなくなります
+mods-strict-judge = この譜面で厳格判定
+mods-strict-judge-sub = この譜面の判定幅を狭めます。全体設定の厳格判定とは重複せず、Perfect+ の判定幅は変わりません。
+mods-strict-global-on = 全体設定の厳格判定が有効です。この譜面の設定を切り替えても、厳格判定は解除されず、判定幅もさらに狭くなりません。
 mods-fullscreen-judge = 全画面判定
 mods-fullscreen-judge-sub = 画面のどこをタップしても判定される
-mods-no-fail = 失敗なし
-mods-no-fail-sub = 失敗は記録されるだけで、途中終了しません
+mods-milthm = Milthm 判定モード
+mods-milthm-sub = 各 Hold の始点をタップします。以降は画面内の任意の位置に指一本で維持できます。成績はローカルのみ。
+mods-no-fail = ノーフェイル
+mods-no-fail-sub = クリア失敗になってもプレイは途中で終了しません。
+rate-failed = 評価スコア失敗
+rate-done = 評価スコア成功
+rate-pro-score-required = この譜面を評価する前に、Phira Proのスコアを提出してください。
+need-update = 譜面更新
+need-update-info-only-content = 譜面情報が更新されました。今すぐ同期しますか？
+need-update-content = 譜面が更新されました。お使いの端末が最新の状態でない場合、譜面をアップロードできません。今すぐ更新しますか？
+request-failed = リクエストが失敗しました
+stabilize = stable申請
+stabilize-warn = Stable 申請は通常3日に1回、Stable 譜面を1つ以上投稿している場合は1日に1回行えます。
+stabilize-requested = stable申請成功
+stabilize-failed = stable申請失敗
+stabilize-approve = specialに承認
+stabilize-approve-ranked = stableに承認
+stabilize-approve-confirm = この譜面評価の承認を確定しますか？この決定は取り消すことができません。
+stabilize-comment = Stable メッセージ
+stabilize-commented = メッセージは正常に送信されました
+stabilize-deny = stableを拒否
+stabilize-approved = 承認されました
+stabilize-approved-passed = 承認され、譜面はstableになりました
+stabilize-denied = 拒否されました
+stabilize-denied-passed = リクエストは却下され、譜面が返却されました
+fav-added = 保存済み（長押しで他のお気に入りを選択）
+still-loading = 読み込み中…
+export = エクスポート
+exporting = エクスポート中…
 mods-no-combo-score = コンボスコアなし
 mods-no-combo-score-sub = 最大コンボをスコアに含めません（スコア = 精度 × 1000000）。*この MOD ではスコア送信不可*
 ldb-local = ローカル
-ldb-acc = 精度
+ldb-acc = 判定精度
 ldb-local-title = ローカル記録
 ldb-local-empty = ローカル記録はまだありません。プレイ後にここで確認できます。
-ldb-local-no-hit = ローカル記録 { $count } 件、このクリックはどの行にも命中しませんでした
+ldb-local-no-hit = ローカル記録は { $count } 件あります。タップした位置に記録はありません。
+mods-perfect-sound = 正解音
+mods-perfect-sound-sub = リズム練習用に、ノーツのジャストタイミング（判定誤差 0 ms）で効果音を鳴らします。有効時はスコアを送信できません。
 
-flash-autoplay-unrated = 自動再生がオン：このプレイはアップロードされず、判定設定は初期値に戻されました
+## Leaderboard sources and server-specific ranks
+
+ldb-refresh = 更新
+ldb-pro = Proランキング
+ldb-mixed = 統合表示
+ldb-official-server = 公式
+ldb-pro-server = Pro
+ldb-loading = 読み込み中…
+ldb-no-record = 記録なし
+ldb-unavailable = 利用不可
+ldb-sign-in = ログイン
+ldb-offline = オフライン
+ldb-rank-unsupported = 未対応
+ldb-my-ranks = サーバー別の自分の順位
+ldb-local-count = 保存済みのプレイ：{ $count } 件
+ldb-local-hint = 記録をタップして詳細を表示
+ldb-offline-hint = オフラインではオンラインランキングを表示できません。
+ldb-accuracy-hint = 取得済みの記録を判定精度順に表示します。順位は表示しません。
+ldb-partial-hint = 一部のサーバーに接続できません。取得済みの記録を表示します。
+ldb-mixed-hint = 各プレイヤーのベスト記録を表示します。統合順位はありません。
+ldb-pro-hint = Pro の上位20件を表示します。順位は Pro 内のものです。
+ldb-sign-in-hint = ログインしてProランキングを表示
+ldb-empty = 記録がありません
+mods-note-behavior = ノーツの種類を変更
+mods-note-behavior-sub = 元の種類、Tap、Drag、Flick の順に切り替えます。すべてのノーツが変わります。プレイとリザルト表示はできますが、スコアは記録されません。
+mods-note-original = 元の種類
+
+pass-rate-edit = 区間達成率を記録
+pass-rate-export = PassRate ファイルをエクスポート
+pass-rate-no-layout = 先に譜面の区間を保存してください

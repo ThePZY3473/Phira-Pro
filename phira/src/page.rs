@@ -12,12 +12,21 @@ pub use favorites::FavoritesPage;
 
 mod history;
 pub use history::HistoryPage;
+pub mod course;
+mod management;
+pub mod plugins;
+pub mod replay_analysis;
+pub mod replays;
+pub mod tools;
+mod hotkeys;
 
 mod home;
 pub use home::HomePage;
 
 mod library;
-pub use library::{request_export, resolve_export, take_export, ExportInfo, LibraryPage, CHOOSE_COVER, CHOSEN_COVER, FAV_UPDATED};
+pub use library::{
+    export_pending, request_export, resolve_export, take_export, ExportConfig, ExportInfo, LibraryPage, CHOOSE_COVER, CHOSEN_COVER, FAV_UPDATED,
+};
 
 mod message;
 pub use message::MessagePage;
@@ -28,12 +37,17 @@ pub use offset::OffsetPage;
 mod respack;
 pub use respack::{ResPackItem, ResPackPage};
 
-mod settings;
+pub(crate) mod settings;
 pub use settings::SettingsPage;
 
+pub mod render;
+pub use render::RenderPage;
+
+mod search_bar;
+
 mod transfer;
-pub use transfer::TransferPage;
 use tokio::sync::Notify;
+pub use transfer::TransferPage;
 
 use crate::{
     client::{Chart, ChartRef, File},
@@ -88,7 +102,7 @@ pub fn illustration_task(notify: Arc<Notify>, path: String, full: bool) -> Task<
         } else {
             img = None;
         }
-        Ok((thumbnail, img))
+        Ok((Images::gpu_ready(thumbnail), img.map(Images::gpu_ready)))
     })
 }
 
@@ -138,7 +152,7 @@ impl Illustration {
             notify: Arc::clone(&notify),
             task: Some(Task::new(async move {
                 notify.notified().await;
-                Ok((file.load_image().await?, None))
+                Ok((Images::gpu_ready(file.load_image().await?), None))
             })),
             loaded: Arc::default(),
             load_time: f32::NAN,
@@ -152,7 +166,7 @@ impl Illustration {
             notify: Arc::clone(&notify),
             task: Some(Task::new(async move {
                 notify.notified().await;
-                Ok((file.load_thumbnail().await?, None))
+                Ok((Images::gpu_ready(file.load_thumbnail().await?), None))
             })),
             loaded: Arc::default(),
             load_time: f32::NAN,
@@ -355,19 +369,22 @@ impl Fader {
 
     pub fn render_title(&mut self, ui: &mut Ui, t: f32, s: &str) {
         let tp = ui.back_rect().center().y;
-        let h = ui.text("L").size(1.2).no_baseline().measure_using(&BOLD_FONT).h;
+        let face = BOLD_FONT.with(|font| font.borrow().as_ref().and_then(|painter| painter.face_covering(s)));
+        let h = ui.text(s).size(1.2).no_baseline().with_font_face(face).measure_using(&BOLD_FONT).h;
         ui.scissor(Rect::new(-1., tp - h / 2., 2., h), |ui| {
             let p = self.progress_scaled(t, 1.6);
-            let tp = tp + h * p - h / 2.;
+            let tp = tp + h * p;
             let mut x = -0.87;
             if s == HOME_LABEL {
-                x -= ui.back_rect().w;
+                x = home_title_left(ui);
             }
             for c in s.chars() {
                 x += ui
                     .text(c.to_string())
+                    .with_font_face(face)
                     .pos(x, tp)
-                    .anchor(0., 0.)
+                    .anchor(0., 0.5)
+                    .no_baseline()
                     .size(1.2)
                     .color(WHITE)
                     .draw_using(&BOLD_FONT)
@@ -376,7 +393,7 @@ impl Fader {
             }
             if s == HOME_LABEL {
                 ui.text(crate::PRO_VERSION_TAG)
-                    .pos(x + 0.01, tp + h - 0.027)
+                    .pos(x + 0.01, tp + h / 2. - 0.027)
                     .anchor(0., 1.)
                     .color(semi_white(0.4))
                     .size(0.5)
@@ -389,6 +406,10 @@ impl Fader {
 /// 主页标题文字。`render_title` 的版式（额外位移、版本号叠加）与它绑定，
 /// 因此改版品牌时只需改这一处，两处判定会自动跟随。
 pub const HOME_LABEL: &str = "PHIRA PRO";
+
+pub fn home_title_left(ui: &Ui) -> f32 {
+    -0.87 - ui.back_rect().w
+}
 
 pub struct SFader {
     time: f32,
@@ -453,12 +474,14 @@ pub struct SharedState {
     pub rt: f32,
     pub fader: Fader,
     pub charts_local: Vec<ChartItem>,
+    pub menu_music: crate::menu_music::MenuMusic,
 
     pub icons: [SafeTexture; 8],
 }
 
 thread_local! {
     static FALLBACK: RefCell<Option<FontArc>> = RefCell::default();
+    static BOLD_REFERENCE: RefCell<Option<FontArc>> = RefCell::default();
     pub static BOLD_FONT_CKSUM: RefCell<Option<String>> = RefCell::default();
 }
 
@@ -470,17 +493,27 @@ fn sha256(data: &[u8]) -> String {
 }
 fn load_font_with_cksum(data: Vec<u8>) -> Result<(FontArc, String)> {
     let cksum = sha256(&data);
-    Ok((FontArc::try_from_vec(data)?, cksum))
+    Ok((prpr::ui::parse_font(data)?, cksum))
 }
 
 fn set_bold_font((font, cksum): (FontArc, String)) {
-    BOLD_FONT.with(move |it| *it.borrow_mut() = Some(TextPainter::new(font, FALLBACK.with(|it| it.borrow().clone()))));
+    BOLD_FONT.with(move |it| {
+        let mut painter = TextPainter::new(font, FALLBACK.with(|it| it.borrow().clone()));
+        BOLD_REFERENCE.with(|reference| {
+            if let Some(reference) = reference.borrow().as_ref() {
+                painter.normalize_to(reference);
+            }
+        });
+        *it.borrow_mut() = Some(painter);
+    });
     BOLD_FONT_CKSUM.with(move |it| *it.borrow_mut() = Some(cksum));
 }
 
 impl SharedState {
     pub async fn new(fallback: FontArc) -> Result<Self> {
         FALLBACK.with(|it| *it.borrow_mut() = Some(fallback));
+        let builtin = load_font_with_cksum(load_file("bold.ttf").await?)?;
+        BOLD_REFERENCE.with(|it| *it.borrow_mut() = Some(builtin.0.clone()));
         let path: PathBuf = dir::bold_font_path()?.into();
         let mut font = None;
         if path.exists() {
@@ -488,7 +521,7 @@ impl SharedState {
         }
         let loaded = match font {
             Some(it) => it,
-            None => load_font_with_cksum(load_file("bold.ttf").await?)?,
+            None => builtin,
         };
         set_bold_font(loaded);
         Ok(Self {
@@ -496,6 +529,7 @@ impl SharedState {
             rt: 0.,
             fader: Fader::new(),
             charts_local: Vec::new(),
+            menu_music: crate::menu_music::MenuMusic::default(),
 
             icons: Resource::load_icons().await?,
         })
@@ -515,6 +549,17 @@ impl SharedState {
     }
 }
 
+static LOCAL_CHARTS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the cached chart list for reload on the next main-scene update.
+pub fn mark_local_charts_dirty() {
+    LOCAL_CHARTS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_local_charts_dirty() -> bool {
+    LOCAL_CHARTS_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Default)]
 #[allow(dead_code)]
 pub enum NextPage {
@@ -526,6 +571,17 @@ pub enum NextPage {
 
 pub trait Page {
     fn label(&self) -> Cow<'static, str>;
+
+    /// 谱面渲染页请求弹出选谱界面。
+    fn take_render_picker_request(&mut self) -> bool {
+        false
+    }
+    /// 选谱界面选中的谱面（`local_path`），其他页面保持为空。
+    fn take_render_chart(&mut self) -> Option<String> {
+        None
+    }
+    /// 接收选谱结果。
+    fn on_render_chart_picked(&mut self, _local_path: String) {}
 
     fn can_play_bgm(&self) -> bool {
         true

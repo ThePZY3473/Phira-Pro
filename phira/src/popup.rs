@@ -230,6 +230,8 @@ pub struct ChooseButton {
     width: Option<f32>,
     height: f32,
     need_to_show: bool,
+    compact: bool,
+    control_text_size: Option<f32>,
 }
 
 impl ChooseButton {
@@ -240,6 +242,8 @@ impl ChooseButton {
             width: None,
             height: 0.34,
             need_to_show: false,
+            compact: false,
+            control_text_size: None,
         }
     }
 
@@ -260,6 +264,10 @@ impl ChooseButton {
         self.popup.selected
     }
 
+    pub fn set_selected(&mut self, index: usize) {
+        self.popup.set_selected(index);
+    }
+
     #[inline]
     pub fn changed(&mut self) -> bool {
         self.popup.changed()
@@ -273,16 +281,59 @@ impl ChooseButton {
         self.popup.set_options(options);
     }
 
+    /// Keep both the control and the popup inside the settings panel.
+    pub fn with_compact_popup(mut self) -> Self {
+        self.compact = true;
+        self.popup.size = 0.42;
+        self
+    }
+
+    pub fn with_control_text_size(mut self, size: f32) -> Self {
+        self.control_text_size = Some(size);
+        self
+    }
+
+    pub fn with_popup_height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popup_rect(&self) -> Rect {
+        self.popup.rect()
+    }
+    #[cfg(test)]
+    pub(crate) fn control_for_test(&self) -> &DRectButton {
+        &self.btn
+    }
+
     pub fn render(&mut self, ui: &mut Ui, r: Rect, t: f32) {
+        self.render_control(ui, r, t, None);
+    }
+
+    pub(crate) fn render_control(&mut self, ui: &mut Ui, r: Rect, t: f32, caption: Option<&str>) {
+        let caption = caption.unwrap_or_else(|| self.popup.options[self.popup.selected].0.as_str());
         self.btn
-            .render_text(ui, r, t, &self.popup.options[self.popup.selected].0, self.popup.size, false);
+            .render_text(ui, r, t, caption, self.control_text_size.unwrap_or(self.popup.size), false);
         if self.need_to_show {
             let pad = 0.007;
             let mut rr = Rect::new(r.x, r.bottom() + pad, self.width.unwrap_or(r.w), self.height);
-            let delta = 0.1;
-            rr.x -= delta;
-            rr.w += delta;
             self.popup.set_bottom(true);
+            if self.compact {
+                let area = ui.content_rect().feather(-0.02);
+                rr.w = rr.w.min(area.w);
+                rr.h = rr.h.min(area.h);
+                let below = ui.rect_to_global(rr);
+                if below.bottom() > area.bottom() {
+                    rr.y = r.y - pad - rr.h;
+                    self.popup.set_bottom(false);
+                }
+                self.popup.set_auto_adjust(Some(area));
+            } else {
+                let delta = 0.1;
+                rr.x -= delta;
+                rr.w += delta;
+            }
             self.popup.show(ui, t, rr);
             self.need_to_show = false;
         }

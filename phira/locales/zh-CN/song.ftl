@@ -123,15 +123,19 @@ mods-instant-death-fc = 突然死亡（FC）
 mods-instant-death-fc-sub = 连击中断立即失败
 mods-no-shader = 无着色器
 mods-no-shader-sub = 禁用着色器特效。*启用此 Mod 后无法上传成绩*
-mods-strict-judge = 严格判定模式
-mods-strict-judge-sub = 所有判定窗口减半
+mods-strict-judge = 本曲严格判定
+mods-strict-judge-sub = 只对本曲启用；与全局严判同时开启不叠加，Perfect+ 保持原区间
+mods-strict-global-on = 全局严判已生效；本曲开关不会关闭全局严判，也不会再次缩小区间
 mods-fullscreen-judge = 全屏判定
 mods-fullscreen-judge-sub = 点击屏幕任意位置都能判定到最近的音符
+mods-milthm = Milthm 判定模式
+mods-milthm-sub = 每根 Hold 需要点击条头，点中后可以共用一个触点续按。成绩仅保存在本地
 mods-no-fail = 无伤模式
 mods-no-fail-sub = 失败只记录，不中断本局
 
 rate-failed = 评分失败
 rate-done = 评分成功
+rate-pro-score-required = 请先完成游玩并将这张谱面的成绩提交到 Pro 服务器
 
 need-update = 谱面更新
 need-update-info-only-content = 谱面信息已更新，需要现在同步这些信息吗？
@@ -168,3 +172,37 @@ ldb-acc = 准度
 ldb-local-title = 本地记录
 ldb-local-empty = 暂无本机记录，游玩一局后即可在此查看。
 ldb-local-no-hit = 本地榜共 { $count } 条，本次点击未命中任何行
+
+mods-perfect-sound = 正解音
+mods-perfect-sound-sub = 在音符的 0ms 时机播放音效，用于熟悉节奏；开启后不可上传成绩。
+
+## Leaderboard sources and server-specific ranks
+ldb-refresh = 刷新
+ldb-pro = Pro榜
+ldb-mixed = 混合榜
+ldb-official-server = 官服
+ldb-pro-server = Pro服
+ldb-loading = 加载中…
+ldb-no-record = 暂无成绩
+ldb-unavailable = 暂不可用
+ldb-sign-in = 请登录
+ldb-offline = 离线
+ldb-rank-unsupported = 暂不提供
+ldb-my-ranks = 我的排名 · 两服独立统计
+ldb-local-count = 本机已保存 { $count } 次游玩
+ldb-local-hint = 点击记录查看成绩详情
+ldb-offline-hint = 离线模式下无法查看在线榜单
+ldb-accuracy-hint = 准度仅按已返回成绩排序，不显示准度名次
+ldb-partial-hint = 部分榜源暂不可用，已展示可用成绩
+ldb-mixed-hint = 每位玩家保留较优成绩 · 不显示混合名次
+ldb-pro-hint = Pro服前 20 · 名次仅统计 Pro服
+ldb-sign-in-hint = 登录后即可查看 Pro榜
+ldb-empty = 暂无成绩
+
+mods-note-behavior = 音符行为
+mods-note-behavior-sub = 循环选择原始、Tap、Drag、Flick。转换全部音符，仍可游玩与结算，本局不计成绩
+mods-note-original = 原始
+
+pass-rate-edit = 记录分段通过率
+pass-rate-export = 导出 PassRate 文件
+pass-rate-no-layout = 请先保存谱面的分段

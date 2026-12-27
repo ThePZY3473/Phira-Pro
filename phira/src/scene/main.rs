@@ -1,4 +1,8 @@
-use super::{import_chart, L10N_LOCAL};
+use super::{
+    import_chart,
+    lane_import::{has_lane_entries, ImportDialog, LanePackage},
+    L10N_LOCAL,
+};
 use crate::{
     charts_view::NEED_UPDATE,
     data::LocalChart,
@@ -25,17 +29,18 @@ use prpr::{
     time::TimeManager,
     ui::{button_hit, Dialog, FontArc, RectButton, Ui, UI_AUDIO},
 };
-use sasa::{AudioClip, Music};
+use sasa::AudioClip;
 use std::{
     any::Any,
     cell::RefCell,
+    collections::VecDeque,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     mem,
     path::{Component, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread_local,
     time::{Duration, Instant},
@@ -44,6 +49,26 @@ use tempfile::tempfile;
 use uuid::Uuid;
 
 const LOW_PASS: f32 = 0.95;
+
+pub(crate) enum ExternalImport {
+    Auto,
+    #[cfg(target_os = "android")]
+    Chart,
+    #[cfg(target_os = "android")]
+    ResourcePack,
+}
+
+static EXTERNAL_IMPORTS: Mutex<VecDeque<(ExternalImport, String)>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn queue_external_import(kind: ExternalImport, path: String) {
+    EXTERNAL_IMPORTS.lock().unwrap().push_back((kind, path));
+}
+
+fn is_resource_pack(path: &str) -> bool {
+    File::open(path).map(BufReader::new).map(zip::ZipArchive::new).is_ok_and(|archive| {
+        archive.is_ok_and(|zip| !has_lane_entries(&zip) && zip.index_for_name("info.yml").is_some() && zip.index_for_name("click.png").is_some())
+    })
+}
 
 /// Phira Pro：把图片缩到很小再当纹理放大画出来（线性过滤）＝一次廉价的模糊。
 /// 供「服务器列表」浮层当磨砂背景用，避免浮层内容与背后界面糊在一起。
@@ -57,6 +82,9 @@ fn blurred_texture(image: &image::DynamicImage) -> SafeTexture {
 }
 
 pub static BGM_VOLUME_UPDATED: AtomicBool = AtomicBool::new(false);
+
+/// Phira Pro：自定义背景音乐被导入 / 恢复默认后置位；主场景在 `update` 里消费并换曲。
+pub static BGM_UPDATED: AtomicBool = AtomicBool::new(false);
 
 /// 外观资源（例如立绘）被导入或替换后置位；主页在 `update` 里消费它并重新加载。
 pub static APPEARANCE_UPDATED: AtomicBool = AtomicBool::new(false);
@@ -113,7 +141,9 @@ struct IdleFps {
 
 impl IdleFps {
     const IDLE_AFTER: Duration = Duration::from_secs(2);
-    const TARGET_PERIOD: Duration = Duration::from_millis(16);
+    // Foreground pacing belongs to the display/VSync. A 16ms idle sleep
+    // quantizes a 120Hz display to 60Hz and also stalls menu animations.
+    const TARGET_PERIOD: Duration = Duration::ZERO;
     const BACKGROUND_PERIOD: Duration = Duration::from_millis(33);
     const MINIMIZED_PERIOD: Duration = Duration::from_millis(100);
 
@@ -163,9 +193,9 @@ impl IdleFps {
 pub struct MainScene {
     state: SharedState,
 
-    bgm: Option<Music>,
-
     background: SafeTexture,
+    #[cfg(feature = "video")]
+    background_video: Option<super::appearance_background::BackgroundVideo>,
     /// Phira Pro：内置背景图（含磨砂版），供「恢复默认背景」使用。
     bg_default: SafeTexture,
     bg_default_blur: SafeTexture,
@@ -173,9 +203,12 @@ pub struct MainScene {
     icon_back: SafeTexture,
 
     pages: Vec<Box<dyn Page>>,
+    course_home_fade: Option<f64>,
 
     idle_fps: IdleFps,
 
+    import_source: Option<Task<Result<ChartImportSource>>>,
+    lane_import: Option<ImportDialog>,
     import_task: Option<Task<Result<(LocalChart, ParseWarnings)>>>,
 
     // deeplink import
@@ -198,6 +231,41 @@ pub struct MainScene {
     batch_import_total: usize,
 }
 
+enum ChartImportSource {
+    Native(File),
+    Lanes(LanePackage),
+    Batch { path: String, info: ExportInfo, count: usize },
+}
+
+fn read_import_source(path: String) -> Result<ChartImportSource> {
+    let file = File::open(&path).context("cannot open file")?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
+    let export_info = match archive.by_name("export.json") {
+        Err(zip::result::ZipError::FileNotFound) => None,
+        Err(err) => return Err(err.into()),
+        Ok(file) => Some(serde_json::from_reader(file)?),
+    };
+    if let Some(info) = export_info {
+        let mut count = 0;
+        for i in 0..archive.len() {
+            let file = archive.by_index(i)?;
+            if file.enclosed_name().is_some_and(|it| it.extension().is_some_and(|ext| ext == "zip")) {
+                count += 1;
+            }
+        }
+        return Ok(ChartImportSource::Batch { path, info, count });
+    }
+    let native_info = archive
+        .file_names()
+        .any(|name| matches!(name.rsplit(['/', '\\']).next(), Some("info.yml" | "info.txt" | "info.csv")));
+    if !native_info && has_lane_entries(&archive) {
+        return Ok(ChartImportSource::Lanes(LanePackage::read(archive)?));
+    }
+    let mut file = archive.into_inner().into_inner();
+    file.rewind()?;
+    Ok(ChartImportSource::Native(file))
+}
+
 enum ImportChart {
     Imported(Box<LocalChart>, ParseWarnings),
     Skipped(String),
@@ -210,24 +278,8 @@ impl MainScene {
         Self::init().await?;
         crate::hud::selftest();
 
-        let bgm = match AudioClip::new(crate::load_res("res/bgm").await) {
-            Ok(bgm_clip) => UI_AUDIO
-                .with(|it| {
-                    it.borrow_mut().create_music(
-                        bgm_clip,
-                        sasa::MusicParams {
-                            amplifier: get_data().config.volume_bgm,
-                            loop_mix_time: 5.46,
-                            command_buffer_size: 64,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .ok(),
-            Err(_) => None,
-        };
-
-        let mut sf = Self::new_inner(bgm, fallback).await?;
+        let mut sf = Self::new_inner(fallback).await?;
+        sf.state.menu_music.refresh();
         sf.pages.push(Box::new(HomePage::new(Arc::clone(&sf.icons)).await?));
         Ok(sf)
     }
@@ -271,21 +323,28 @@ impl MainScene {
         Ok(())
     }
 
-    async fn new_inner(bgm: Option<Music>, fallback: FontArc) -> Result<Self> {
+    async fn new_inner(fallback: FontArc) -> Result<Self> {
         let state = SharedState::new(fallback).await?;
+        let icons = Arc::new(Icons::new().await?);
         Ok(Self {
             state,
 
-            bgm,
-
             background: TEX_BACKGROUND.with(|it| it.borrow().clone().unwrap()),
+            #[cfg(feature = "video")]
+            background_video: super::appearance_background::BackgroundVideo::load(get_time()).unwrap_or_else(|error| {
+                tracing::warn!(?error, "failed to load background video");
+                None
+            }),
             bg_default: TEX_BACKGROUND_DEFAULT.with(|it| it.borrow().clone().unwrap()),
             bg_default_blur: TEX_BACKGROUND_BLUR_DEFAULT.with(|it| it.borrow().clone().unwrap()),
             btn_back: RectButton::new(),
             icon_back: TEX_ICON_BACK.with(|it| it.borrow().clone().unwrap()),
 
             pages: Vec::new(),
+            course_home_fade: None,
 
+            import_source: None,
+            lane_import: None,
             import_task: None,
 
             deeplink_pending: None,
@@ -295,7 +354,7 @@ impl MainScene {
             deeplink_chart: None,
             deeplink_scene: None,
 
-            icons: Arc::new(Icons::new().await?),
+            icons,
 
             batch_import_confirm: Arc::default(),
             batch_import: None,
@@ -310,9 +369,7 @@ impl MainScene {
 
     fn pop(&mut self) {
         if !self.pages.last().unwrap().can_play_bgm() && self.pages[self.pages.len() - 2].can_play_bgm() {
-            if let Some(bgm) = &mut self.bgm {
-                let _ = bgm.fade_in(0.5);
-            }
+            let _ = self.state.menu_music.set_active(true);
         }
         self.state.fader.back(self.state.t);
     }
@@ -323,14 +380,22 @@ impl MainScene {
 }
 
 impl Scene for MainScene {
-    fn on_result(&mut self, _tm: &mut TimeManager, result: Box<dyn Any>) -> Result<()> {
+    fn on_result(&mut self, tm: &mut TimeManager, result: Box<dyn Any>) -> Result<()> {
+        if result.is::<crate::page::course::ReturnHome>() {
+            while self.pages.len() > 1 {
+                self.pages.last_mut().unwrap().exit()?;
+                self.pages.pop();
+            }
+            self.state.fader = crate::page::Fader::new();
+            self.state.menu_music.set_low_pass(0.)?;
+            self.course_home_fade = Some(tm.real_time());
+            return Ok(());
+        }
         self.pages.last_mut().unwrap().on_result(result, &mut self.state)
     }
 
     fn enter(&mut self, tm: &mut TimeManager, _target: Option<RenderTarget>) -> Result<()> {
-        if let Some(bgm) = &mut self.bgm {
-            let _ = bgm.fade_in(1.3);
-        }
+        self.state.menu_music.set_active(self.pages.last().is_some_and(|it| it.can_play_bgm()))?;
         self.state.update(tm);
         self.pages.last_mut().unwrap().enter(&mut self.state)?;
         Ok(())
@@ -338,9 +403,7 @@ impl Scene for MainScene {
 
     fn resume(&mut self, tm: &mut TimeManager) -> Result<()> {
         tm.resume();
-        if let Some(bgm) = &mut self.bgm {
-            bgm.play()?;
-        }
+        self.state.menu_music.set_active(self.pages.last().is_some_and(|it| it.can_play_bgm()))?;
         self.state.update(tm);
         self.pages.last_mut().unwrap().resume()?;
         Ok(())
@@ -348,19 +411,27 @@ impl Scene for MainScene {
 
     fn pause(&mut self, tm: &mut TimeManager) -> Result<()> {
         tm.pause();
-        if let Some(bgm) = &mut self.bgm {
-            bgm.pause()?;
-        }
+        self.state.menu_music.set_active(false)?;
         self.state.update(tm);
         self.pages.last_mut().unwrap().pause()?;
         Ok(())
     }
 
     fn touch(&mut self, tm: &mut TimeManager, touch: &Touch) -> Result<bool> {
+        if let Some(dialog) = &mut self.lane_import {
+            if let Some(confirmed) = dialog.touch(touch, tm.real_time() as f32) {
+                let dialog = self.lane_import.take().unwrap();
+                if confirmed {
+                    let (package, difficulty, layout) = dialog.into_conversion();
+                    self.import_task = Some(Task::new(async move { import_chart(package.convert(difficulty, layout)?).await }));
+                }
+            }
+            return Ok(true);
+        }
         if self.state.fader.transiting() {
             return Ok(false);
         }
-        if self.import_task.is_some() {
+        if self.import_task.is_some() || self.import_source.is_some() {
             return Ok(true);
         }
         if self.deeplink_dl.is_some() {
@@ -394,9 +465,7 @@ impl Scene for MainScene {
             button_hit();
             if !self.pages.last_mut().unwrap().on_back_pressed(&mut self.state) {
                 if self.pages.len() == 2 {
-                    if let Some(bgm) = &mut self.bgm {
-                        bgm.set_low_pass(0.)?;
-                    }
+                    self.state.menu_music.set_low_pass(0.)?;
                 }
                 self.pop();
             }
@@ -406,6 +475,9 @@ impl Scene for MainScene {
     }
 
     fn update(&mut self, tm: &mut TimeManager) -> Result<()> {
+        if crate::page::take_local_charts_dirty() {
+            self.state.reload_local_charts();
+        }
         /// HUD 编辑器请求切页：重建页面栈（根页面保留、不重建，因此不需要异步）。
         fn goto_hud_page(pages: &mut Vec<Box<dyn Page>>, icons: &Arc<Icons>, state: &mut SharedState, p: crate::hud::PageId) -> Result<()> {
             use crate::hud::PageId;
@@ -418,7 +490,7 @@ impl Scene for MainScene {
                     pages.push(Box::new(page));
                 }
                 PageId::Settings => {
-                    let page = crate::page::SettingsPage::new(icons.icon.clone(), icons.lang.clone());
+                    let page = crate::page::SettingsPage::new(icons.icon.clone(), icons.lang.clone(), icons.search.clone(), icons.close.clone());
                     pages.push(Box::new(page));
                 }
                 PageId::Favorites => {
@@ -449,24 +521,30 @@ impl Scene for MainScene {
         UI_AUDIO.with(|it| it.borrow_mut().recover_if_needed())?;
         let s = &mut self.state;
         s.update(tm);
+        if self.pages.last_mut().unwrap().take_render_picker_request() {
+            let picker = crate::page::LibraryPage::new_render_picker(Arc::clone(&self.icons), s.icons.clone())?;
+            self.pages.push(Box::new(picker));
+            self.pages.last_mut().unwrap().enter(s)?;
+        }
         if s.fader.transiting() {
             let pos = self.pages.len() - 2;
             self.pages[pos].update(s)?;
         }
         self.pages.last_mut().unwrap().update(s)?;
+        if let Some(local_path) = self.pages.last_mut().unwrap().take_render_chart() {
+            self.pages.pop().unwrap().exit()?;
+            self.pages.last_mut().unwrap().enter(s)?;
+            self.pages.last_mut().unwrap().on_render_chart_picked(local_path);
+        }
         if !s.fader.transiting() {
             match self.pages.last_mut().unwrap().next_page() {
                 NextPage::Overlay(mut sub) => {
                     if self.pages.len() == 1 {
-                        if let Some(bgm) = &mut self.bgm {
-                            bgm.set_low_pass(LOW_PASS)?;
-                        }
+                        s.menu_music.set_low_pass(LOW_PASS)?;
                     }
                     sub.enter(s)?;
                     if !sub.can_play_bgm() {
-                        if let Some(bgm) = &mut self.bgm {
-                            let _ = bgm.fade_out(0.5);
-                        }
+                        s.menu_music.leave();
                     }
                     self.pages.push(sub);
                     s.fader.sub(s.t);
@@ -489,12 +567,25 @@ impl Scene for MainScene {
             self.background = bg;
             TEX_BACKGROUND.with(|it| *it.borrow_mut() = Some(self.background.clone()));
             TEX_BACKGROUND_BLUR.with(|it| *it.borrow_mut() = Some(blur));
-        }
-        if let Some(bgm) = &mut self.bgm {
-            if BGM_VOLUME_UPDATED.fetch_and(false, Ordering::Relaxed) {
-                bgm.set_amplifier(get_data().config.volume_bgm)?;
+            #[cfg(feature = "video")]
+            {
+                self.background_video = super::appearance_background::BackgroundVideo::load(tm.real_time()).unwrap_or_else(|error| {
+                    show_error(error);
+                    None
+                });
             }
         }
+        #[cfg(feature = "video")]
+        if let Some(video) = &mut self.background_video {
+            video.update(tm.real_time(), get_data().config.background_video_crossfade)?;
+        }
+        if BGM_UPDATED.swap(false, Ordering::Relaxed) {
+            self.state.menu_music.refresh();
+        }
+        if BGM_VOLUME_UPDATED.swap(false, Ordering::Relaxed) {
+            self.state.menu_music.update_volume()?;
+        }
+        self.state.menu_music.update()?;
         if let Some(task) = &mut self.import_task {
             if let Some(res) = task.take() {
                 match res {
@@ -515,59 +606,51 @@ impl Scene for MainScene {
                 self.import_task = None;
             }
         }
-        if let Some((id, file)) = take_file() {
-            match id.as_str() {
-                "_import_auto" => {
-                    let new_id = match File::open(&file).map(BufReader::new).map(zip::ZipArchive::new) {
-                        Ok(Ok(zip)) => {
-                            if zip.file_names().any(|name| name.ends_with("click.png")) {
-                                "_import_respack"
-                            } else {
-                                "_import"
-                            }
-                        }
-                        _ => "_import",
-                    };
-                    return_file(new_id.to_owned(), file);
+        if let Some(source) = self.import_source.as_mut().and_then(Task::take) {
+            self.import_source = None;
+            match source {
+                Err(err) => show_error(err.context(itl!("import-failed"))),
+                Ok(ChartImportSource::Native(file)) => self.import_task = Some(Task::new(import_chart(file))),
+                Ok(ChartImportSource::Lanes(package)) => self.lane_import = Some(ImportDialog::new(package)),
+                Ok(ChartImportSource::Batch { path, info, count }) => {
+                    self.batch_import = Some((path, info));
+                    self.batch_import_total = count;
+                    confirm_dialog(itl!("batch-import"), itl!("batch-import-confirm", "count" => count), self.batch_import_confirm.clone());
                 }
+            }
+        }
+        if let Some(dialog) = &mut self.lane_import {
+            dialog.update();
+        }
+        let mut selected_file = take_file();
+        if selected_file.is_none()
+            && self.import_task.is_none() && self.import_source.is_none() && self.lane_import.is_none()
+            && self.batch_import_task.is_none() && self.deeplink_dl.is_none()
+            && DIALOG.with(|it| it.borrow().is_none())
+        {
+            let external = EXTERNAL_IMPORTS.lock().unwrap().pop_front();
+            selected_file = external.map(|(kind, file)| {
+                let id = match kind {
+                    ExternalImport::Auto => "_import_auto",
+                    #[cfg(target_os = "android")]
+                    ExternalImport::Chart => "_import",
+                    #[cfg(target_os = "android")]
+                    ExternalImport::ResourcePack => "_import_respack",
+                };
+                (id.to_owned(), file)
+            });
+        }
+        if let Some((mut id, file)) = selected_file {
+            if id == "_import_auto" {
+                id = if is_resource_pack(&file) { "_import_respack" } else { "_import" }.to_owned();
+            }
+            match id.as_str() {
                 "_import" => {
-                    let export_info = (|| -> Result<Option<(ExportInfo, usize)>> {
-                        let file = File::open(&file)?;
-                        let mut archive = zip::ZipArchive::new(file)?;
-                        let export_info = match archive.by_name("export.json") {
-                            Err(zip::result::ZipError::FileNotFound) => {
-                                return Ok(None);
-                            }
-                            Err(err) => {
-                                return Err(err.into());
-                            }
-                            Ok(file) => serde_json::from_reader(file)?,
-                        };
-                        let mut count = 0;
-                        for i in 0..archive.len() {
-                            let file = archive.by_index(i)?;
-                            if file.enclosed_name().is_some_and(|it| it.extension().is_some_and(|ext| ext == "zip")) {
-                                count += 1;
-                            }
-                        }
-                        Ok(Some((export_info, count)))
-                    })();
-                    match export_info {
-                        Err(err) => {
-                            show_error(err.context(itl!("import-failed")));
-                        }
-                        Ok(None) => {
-                            self.import_task = Some(Task::new(async move {
-                                let file = File::open(&file).context("cannot open file")?;
-                                import_chart(file).await
-                            }));
-                        }
-                        Ok(Some((info, count))) => {
-                            self.batch_import = Some((file, info));
-                            self.batch_import_total = count;
-                            confirm_dialog(itl!("batch-import"), itl!("batch-import-confirm", "count" => count), self.batch_import_confirm.clone());
-                        }
-                    };
+                    if self.import_task.is_none() && self.import_source.is_none() && self.lane_import.is_none() && self.deeplink_dl.is_none() {
+                        self.import_source = Some(Task::new(async move { read_import_source(file) }));
+                    } else {
+                        return_file(id, file);
+                    }
                 }
                 "_import_respack" => {
                     let root = dir::respacks()?;
@@ -646,6 +729,8 @@ impl Scene for MainScene {
         // replaces the current dialog, and a pending deeplink can simply wait.
         if self.deeplink_dl.is_none()
             && self.import_task.is_none()
+            && self.import_source.is_none()
+            && self.lane_import.is_none()
             && self.deeplink_chart.is_none()
             && self.deeplink_scene.is_none()
             && DIALOG.with(|it| it.borrow().is_none())
@@ -714,7 +799,12 @@ impl Scene for MainScene {
             }
             self.deeplink_chart = None;
         }
-        if self.deeplink_confirm.load(Ordering::Relaxed) && self.deeplink_dl.is_none() && self.import_task.is_none() {
+        if self.deeplink_confirm.load(Ordering::Relaxed)
+            && self.deeplink_dl.is_none()
+            && self.import_task.is_none()
+            && self.import_source.is_none()
+            && self.lane_import.is_none()
+        {
             self.deeplink_confirm.store(false, Ordering::Relaxed);
             if let Some(target) = self.deeplink_pending.take() {
                 self.deeplink_dl = Some(deeplink::start_deeplink_download(target)?);
@@ -891,10 +981,16 @@ impl Scene for MainScene {
     fn render(&mut self, tm: &mut TimeManager, ui: &mut Ui) -> Result<()> {
         set_camera(&ui.camera());
 
-        STRIPE_MATERIAL.set_uniform("time", ((tm.real_time() * 0.025) % (std::f64::consts::PI * 2.)) as f32);
-        gl_use_material(*STRIPE_MATERIAL);
-        ui.fill_rect(ui.screen_rect(), (*self.background, ui.screen_rect()));
-        gl_use_default_material();
+        #[cfg(feature = "video")]
+        let video_drawn = self.background_video.as_ref().is_some_and(|video| video.render(-ui.camera().zoom.y));
+        #[cfg(not(feature = "video"))]
+        let video_drawn = false;
+        if !video_drawn {
+            STRIPE_MATERIAL.set_uniform("time", ((tm.real_time() * 0.025) % (std::f64::consts::PI * 2.)) as f32);
+            gl_use_material(*STRIPE_MATERIAL);
+            ui.fill_rect(ui.screen_rect(), (*self.background, ui.screen_rect()));
+            gl_use_default_material();
+        }
 
         let s = &mut self.state;
         s.update(tm);
@@ -940,7 +1036,7 @@ impl Scene for MainScene {
             crate::hud::editor_render(ui);
         }
 
-        if self.import_task.is_some() {
+        if self.import_task.is_some() || self.import_source.is_some() {
             ui.full_loading(itl!("importing"), s.t);
         }
         if let Some(dl) = &mut self.deeplink_dl {
@@ -955,6 +1051,16 @@ impl Scene for MainScene {
             ui.full_loading(itl!("batch-importing", "current" => current, "total" => total), s.t);
         }
 
+        if let Some(start) = self.course_home_fade {
+            let p = ((tm.real_time() - start) / 0.6).clamp(0., 1.) as f32;
+            ui.fill_rect(ui.screen_rect(), prpr::ext::semi_black(1. - p * p * (3. - 2. * p)));
+            if p >= 1. {
+                self.course_home_fade = None;
+            }
+        }
+        if let Some(dialog) = &mut self.lane_import {
+            dialog.render(ui, tm.real_time() as f32);
+        }
         self.idle_fps.settle();
 
         Ok(())
@@ -962,16 +1068,12 @@ impl Scene for MainScene {
 
     fn next_scene(&mut self, _tm: &mut TimeManager) -> NextScene {
         if let Some(next) = self.deeplink_scene.take() {
-            if let Some(bgm) = &mut self.bgm {
-                let _ = bgm.fade_out(0.5);
-            }
+            self.state.menu_music.leave();
             return next;
         }
         let res = self.pages.last_mut().unwrap().next_scene(&mut self.state);
         if !matches!(res, NextScene::None) {
-            if let Some(bgm) = &mut self.bgm {
-                let _ = bgm.fade_out(0.5);
-            }
+            self.state.menu_music.leave();
         }
         res
     }

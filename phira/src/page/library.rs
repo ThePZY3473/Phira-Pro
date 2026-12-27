@@ -54,6 +54,13 @@ thread_local! {
 
 const PAGE_NUM: u64 = 28;
 
+fn move_in_display_order<T>(items: &mut Vec<T>, from: usize, to: usize, descending: bool) {
+    let index = |position| if descending { items.len() - 1 - position } else { position };
+    let (from, to) = (index(from), index(to));
+    let item = items.remove(from);
+    items.insert(to, item);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChartListType {
     Local,
@@ -120,7 +127,12 @@ pub struct LibraryPage {
     order_meta_menu: Popup,
     need_show_order_meta_menu: bool,
 
-    order_rev: bool,
+    order_direction: Option<bool>,
+    played_filter: usize,
+    course_btn: DRectButton,
+    course_start: DRectButton,
+    course_selection: Option<Vec<ChartRef>>,
+    course_next: Option<NextScene>,
 
     filter_btn: DRectButton,
     tags: TagsDialog,
@@ -164,9 +176,20 @@ pub struct LibraryPage {
     export_task: Option<mpsc::Receiver<Result<()>>>,
     export_progress: Arc<AtomicU32>,
     export_total: usize,
+    /// 谱面渲染页用的选谱模式：返回 `local_path` 而不是谱面 id。
+    render_picker: bool,
 }
 
 impl LibraryPage {
+    fn exit_course(&mut self) {
+        self.course_selection = None;
+        self.course_start.invalidate();
+        for list in self.tabs.iter_mut() {
+            list.view.multi_select = None;
+            list.view.selection_limit = None;
+        }
+    }
+
     pub fn new(icons: Arc<Icons>, rank_icons: [SafeTexture; 8]) -> Result<Self> {
         NEED_UPDATE.store(true, Ordering::Relaxed);
         let icon_star = icons.star.clone();
@@ -205,7 +228,12 @@ impl LibraryPage {
             order_meta_menu: Popup::new().with_size(0.5),
             need_show_order_meta_menu: false,
 
-            order_rev: true,
+            order_direction: None,
+            played_filter: 0,
+            course_btn: DRectButton::new(),
+            course_start: DRectButton::new(),
+            course_selection: None,
+            course_next: None,
 
             filter_btn: DRectButton::new(),
             tags: TagsDialog::new(true).tap_mut(|it| it.perms = get_data().me.as_ref().map(|it| it.perms()).unwrap_or_default()),
@@ -251,7 +279,18 @@ impl LibraryPage {
             export_task: None,
             export_progress: Arc::default(),
             export_total: 0,
+            render_picker: false,
         })
+    }
+
+    pub fn new_render_picker(icons: Arc<Icons>, rank_icons: [SafeTexture; 8]) -> Result<Self> {
+        let mut page = Self::new(icons, rank_icons)?;
+        page.render_picker = true;
+        let view = &mut page.tabs.selected_mut().view;
+        view.select_on_click = true;
+        view.selection_only = true;
+        view.allow_multi_select = false;
+        Ok(page)
     }
 }
 
@@ -261,6 +300,25 @@ impl LibraryPage {
             0
         } else {
             self.online_total_page
+        }
+    }
+
+    fn descending(&self) -> bool {
+        self.order_direction.unwrap_or(matches!(self.current_order, ChartOrder::Default | ChartOrder::Rating))
+    }
+
+    fn order_label(&self, order: ChartOrder) -> Cow<'static, str> {
+        match (self.tabs.selected().ty, order) {
+            (ChartListType::Popular, ChartOrder::Default) => tl!("popular"),
+            (ChartListType::Local, ChartOrder::Default) => tl!("order-default"),
+            _ => order.label(),
+        }
+    }
+
+    fn note_page_order(&self) {
+        let ty = self.tabs.selected().ty;
+        if ty == ChartListType::Popular || (ty != ChartListType::Local && self.current_order.uses_local_data()) {
+            show_message(tl!("order-current-page"));
         }
     }
 
@@ -283,14 +341,17 @@ impl LibraryPage {
         self.tabs.selected_mut().view.clear();
         let page = self.current_page;
         let search = self.search_str.clone();
+        let chart_order = self.current_order;
+        let descending = self.descending();
         let order = {
             let order = match self.current_order {
                 ChartOrder::Default => "updated",
                 ChartOrder::Name => "name",
                 ChartOrder::Rating => "rating",
                 ChartOrder::Difficulty => "difficulty",
+                _ => "updated",
             };
-            if self.order_rev {
+            if descending {
                 format!("-{order}")
             } else {
                 order.to_owned()
@@ -336,13 +397,16 @@ impl LibraryPage {
             } else if show_unreviewed {
                 q = q.query("reviewed", "false").query("stableRequest", "false");
             }
-            let (remote_charts, count) = q
+            let (mut remote_charts, count) = q
                 .query("type", typ.to_string())
                 .query("division", division)
                 .page(page)
                 .page_num(PAGE_NUM)
                 .send()
                 .await?;
+            if popular {
+                chart_order.apply_popular(&mut remote_charts, descending);
+            }
             let total_page = if count == 0 { 0 } else { (count - 1) / PAGE_NUM + 1 };
             let charts: Vec<_> = remote_charts.iter().map(ChartDisplayItem::from_remote).collect();
             Ok((charts, remote_charts, total_page))
@@ -350,22 +414,33 @@ impl LibraryPage {
     }
 
     fn sync_local(&mut self, s: &SharedState) {
+        let descending = self.descending();
         let mut charts_local = s.charts_local.iter().collect::<Vec<_>>();
-        self.current_order.apply(&mut charts_local, |it| it);
-        if self.order_rev {
-            charts_local.reverse();
-        }
+        self.current_order.apply(&mut charts_local, descending, |it| it);
 
         let search_by_id = if let Some(id_str) = self.search_str.strip_prefix('#') {
             id_str.trim().parse::<i32>().ok()
         } else {
             None
         };
+        let played_filter = self.played_filter;
+        let played_history: HashSet<_> = crate::history::all().iter().map(|r| r.key.clone()).collect();
         let local_matcher = |chart: &ChartItem| {
+            let played = chart
+                .local_path
+                .as_deref()
+                .and_then(|p| get_data().charts.iter().find(|c| c.local_path == p))
+                .and_then(|c| c.record.as_ref());
+            let has_played = played.is_some() || played_history.contains(&crate::replay::key_for(chart.info.id, chart.local_path.as_deref()));
+            if played_filter == 1 && has_played || played_filter == 2 && !has_played || played_filter == 3 && played.is_some_and(|r| r.full_combo) {
+                return false;
+            }
             if let Some(search_id) = search_by_id {
                 chart.info.id == Some(search_id)
             } else {
-                chart.info.name.to_ascii_lowercase().contains(&self.search_str.to_ascii_lowercase())
+                [&chart.info.name, &chart.info.composer, &chart.info.charter]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&self.search_str.to_lowercase()))
             }
         };
 
@@ -402,14 +477,8 @@ impl LibraryPage {
                         None
                     }
                 }));
-                self.current_order.apply(&mut charts, |it| it.chart.as_ref().unwrap());
-                if self.order_rev {
-                    charts.reverse();
-                }
+                self.current_order.apply(&mut charts, descending, |it| it.chart.as_ref().unwrap());
             } else {
-                if cfg!(closed) {
-                    charts.push(ChartDisplayItem::new(None, None));
-                }
                 charts.extend(
                     charts_local
                         .iter()
@@ -417,6 +486,7 @@ impl LibraryPage {
                         .map(|it| ChartDisplayItem::new(Some((*it).clone()), None)),
                 )
             }
+            charts.insert(0, ChartDisplayItem::new(None, None));
             list.view.set(s.t, charts);
         }
     }
@@ -424,6 +494,7 @@ impl LibraryPage {
     fn on_order_update(&mut self, s: &mut SharedState) {
         let list = self.tabs.selected_mut();
         if list.ty == ChartListType::Local {
+            list.view.reset_scroll();
             self.sync_local(s);
         } else {
             self.current_page = 0;
@@ -439,9 +510,12 @@ impl LibraryPage {
     }
 
     fn update_order_meta_menu_options(&mut self) {
+        let order = self.order_label(self.current_order);
+        let direction = if self.descending() { tl!("order-desc") } else { tl!("order-asc") };
         self.order_meta_menu.set_options(vec![
-            tl!("order-by", "order" => self.current_order.label()),
-            if self.order_rev { tl!("order-desc") } else { tl!("order-asc") }.into(),
+            tl!("order-by", "order" => order),
+            tl!("order-direction", "direction" => direction),
+            format!("筛选：{}", ["全部", "未游玩", "已游玩", "未全连"][self.played_filter]),
         ]);
     }
 
@@ -467,6 +541,20 @@ impl LibraryPage {
     }
 }
 
+#[cfg(test)]
+mod order_tests {
+    #[test]
+    fn reorders_the_same_visible_items_in_either_display_direction() {
+        let mut ascending = vec!["a", "b", "c", "d"];
+        super::move_in_display_order(&mut ascending, 0, 2, false);
+        assert_eq!(ascending, ["b", "c", "a", "d"]);
+
+        let mut descending = vec!["a", "b", "c", "d"];
+        super::move_in_display_order(&mut descending, 0, 2, true);
+        assert_eq!(descending, ["a", "d", "b", "c"]);
+    }
+}
+
 pub struct ExportConfig {
     pub file: File,
     pub deleter: Box<dyn FnOnce() -> io::Result<()> + Send>,
@@ -486,7 +574,7 @@ static EXPORT_PICKER_PATH: Mutex<Option<String>> = Mutex::new(None);
 fn present_export_picker(path: String) {
     use objc2::{available, define_class, rc::Retained, runtime::ProtocolObject, MainThreadMarker, MainThreadOnly};
     use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString, NSURL};
-    use objc2_ui_kit::{UIDocumentPickerDelegate, UIDocumentPickerViewController};
+    use objc2_ui_kit::{UIApplication, UIDocumentPickerDelegate, UIDocumentPickerViewController};
 
     thread_local! {
         static DELEGATE: RefCell<Option<Retained<PickerDelegate>>> = const { RefCell::new(None) };
@@ -538,18 +626,32 @@ fn present_export_picker(path: String) {
     picker.setDelegate(Some(ProtocolObject::from_ref(&*dlg_obj)));
     DELEGATE.with(|it| *it.borrow_mut() = Some(dlg_obj));
 
-    if let Some(controller) = inputbox::backend::IOS::get_top_view_controller(mtm) {
+    // This app uses a window-based lifecycle; the inputbox scene lookup can
+    // miss its active window. Use the same root as the import picker first.
+    let app = UIApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    let controller = app
+        .keyWindow()
+        .and_then(|window| window.rootViewController())
+        .or_else(|| inputbox::backend::IOS::get_top_view_controller(mtm));
+    if let Some(mut controller) = controller {
+        while let Some(presented) = controller.presentedViewController() {
+            controller = presented;
+        }
         controller.presentViewController_animated_completion(&picker, true, None);
     } else {
         show_error(Error::msg("Failed to present export dialog"));
     }
 }
 
-pub fn request_export(suggested_name: String) {
+pub fn request_export(suggested_name: String) -> bool {
     cfg_if::cfg_if! {
         if #[cfg(target_os = "android")] {
             unsafe {
                 let env = miniquad::native::attach_jni_env();
+                if (**env).PushLocalFrame.unwrap()(env, 8) != 0 {
+                    return false;
+                }
                 let ctx = ndk_context::android_context().context();
                 let class = (**env).GetObjectClass.unwrap()(env, ctx);
                 let method =
@@ -561,7 +663,9 @@ pub fn request_export(suggested_name: String) {
                     method,
                     (**env).NewStringUTF.unwrap()(env, url.as_ptr()),
                 );
+                (**env).PopLocalFrame.unwrap()(env, std::ptr::null_mut());
             }
+            true
         } else if #[cfg(target_os = "ios")] {
             use objc2_foundation::NSTemporaryDirectory;
 
@@ -582,8 +686,10 @@ pub fn request_export(suggested_name: String) {
                 EXPORT_PICKER_PATH.lock().unwrap().replace(output_path_str);
             }
             EXPORT_CONFIG.lock().unwrap().replace(config);
+            true
         } else if #[cfg(target_env = "ohos")] {
             miniquad::native::call_request_callback(format!("{{\"action\":\"request_export\",\"filename\":\"{}\"}}", suggested_name));
+            true
         } else {
             if let Some(output_path) = rfd::FileDialog::new().set_title(tl!("multi-export-title")).set_file_name(&suggested_name).save_file() {
                 let config = File::create(&output_path).map(|file| ExportConfig {
@@ -591,6 +697,9 @@ pub fn request_export(suggested_name: String) {
                     deleter: Box::new(move || std::fs::remove_file(output_path)),
                 });
                 EXPORT_CONFIG.lock().unwrap().replace(config);
+                true
+            } else {
+                false
             }
         }
     }
@@ -598,6 +707,10 @@ pub fn request_export(suggested_name: String) {
 
 pub fn take_export() -> Option<io::Result<ExportConfig>> {
     EXPORT_CONFIG.lock().unwrap().take()
+}
+/// Whether an export config is waiting in the slot, without claiming it.
+pub fn export_pending() -> bool {
+    EXPORT_CONFIG.lock().unwrap().is_some()
 }
 pub fn resolve_export() {
     #[cfg(target_os = "ios")]
@@ -661,8 +774,35 @@ mod ohos_export {
 }
 
 impl Page for LibraryPage {
+    fn take_render_chart(&mut self) -> Option<String> {
+        if !self.render_picker {
+            return None;
+        }
+        let picked = self.tabs.selected_mut().view.picked.take()?;
+        match picked.local_path {
+            Some(path) => Some(path),
+            None => {
+                show_message("请先下载这首谱面").warn();
+                None
+            }
+        }
+    }
+
+    fn on_back_pressed(&mut self, _: &mut SharedState) -> bool {
+        if self.course_selection.is_some() {
+            self.exit_course();
+            true
+        } else {
+            false
+        }
+    }
+
     fn label(&self) -> Cow<'static, str> {
-        tl!("label")
+        if self.course_selection.is_some() {
+            "课题模式".into()
+        } else {
+            tl!("label")
+        }
     }
 
     fn enter(&mut self, s: &mut SharedState) -> Result<()> {
@@ -684,6 +824,39 @@ impl Page for LibraryPage {
     }
 
     fn touch(&mut self, touch: &Touch, s: &mut SharedState) -> Result<bool> {
+        if !self.render_picker && self.course_btn.touch(touch, s.t) {
+            if self.course_selection.is_some() {
+                self.exit_course();
+            } else {
+                self.course_selection = Some(Vec::new());
+                self.tabs.goto(s.rt, 0);
+                for list in self.tabs.iter_mut() {
+                    list.view.multi_select = Some(Vec::new());
+                    list.view.selection_limit = Some(3);
+                }
+                self.multi_operation_btn.invalidate();
+                self.multi_select_btn.invalidate();
+                self.multi_select_cancel_btn.invalidate();
+            }
+            return Ok(true);
+        }
+        if !self.render_picker && self.course_selection.is_some() && self.course_start.touch(touch, s.t) {
+            let selection = self.course_selection.as_ref().unwrap();
+            if selection.len() != 3 {
+                show_message("请选择三首曲目后开始游玩").warn();
+                return Ok(true);
+            }
+            let paths = selection
+                .iter()
+                .map(|r| {
+                    r.find_local_path()?
+                        .map(|p| p.into_owned())
+                        .ok_or_else(|| anyhow!("缺少课题谱面，请先下载或导入"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.course_next = Some(NextScene::Overlay(Box::new(crate::page::course::CourseScene::new(paths))));
+            return Ok(true);
+        }
         let t = s.t;
         if self.sync_fav_task.is_some()
             || self.export_task.is_some()
@@ -727,7 +900,11 @@ impl Page for LibraryPage {
         if charts_view.transiting() {
             return Ok(true);
         }
-        if charts_view.touch(touch, t, s.rt)? {
+        let consumed = charts_view.touch(touch, t, s.rt)?;
+        if self.course_selection.is_some() {
+            self.course_selection = charts_view.multi_select.clone();
+        }
+        if consumed {
             return Ok(true);
         }
         if choose_cover {
@@ -804,7 +981,7 @@ impl Page for LibraryPage {
             }
             ChartListType::Popular => {}
         }
-        if self.tabs.selected_mut().view.multi_select.is_some() {
+        if self.course_selection.is_none() && self.tabs.selected_mut().view.multi_select.is_some() {
             if self.multi_operation_btn.touch(touch, t) {
                 let mut options = vec!["multi-export", "multi-create-fav", "multi-manage-fav"];
                 if self.tabs.selected_mut().view.allow_edit {
@@ -849,7 +1026,6 @@ impl Page for LibraryPage {
 
         if self.tabs.selected().ty == ChartListType::Local && self.current_order == ChartOrder::Rating {
             self.current_order = ChartOrder::Default;
-            self.order_rev = true;
         }
 
         self.tags.update(t);
@@ -867,7 +1043,13 @@ impl Page for LibraryPage {
                 self.load_online();
             }
         }
-        if cfg!(closed) && self.tabs.selected_mut().view.clicked_special {
+        if let Some(selection) = &self.course_selection {
+            for list in self.tabs.iter_mut() {
+                list.view.multi_select = Some(selection.clone());
+                list.view.selection_limit = Some(3);
+            }
+        }
+        if self.tabs.selected_mut().view.clicked_special {
             let icons = Arc::clone(&self.icons);
             self.next_page_task = Some(Box::pin(async move { Ok(NextPage::Overlay(Box::new(CollectionPage::new(icons).await?))) }));
             self.tabs.selected_mut().view.clicked_special = false;
@@ -897,12 +1079,30 @@ impl Page for LibraryPage {
         }
         self.tags_last_show = self.tags.showing();
         self.rating_last_show = self.rating.showing();
+        let descending = self.descending();
         if let Some(task) = &mut self.online_task {
             if let Some(res) = task.take() {
                 match res {
                     Err(err) => show_error(err.context(tl!("failed-to-load-online"))),
-                    Ok(res) => {
+                    Ok(mut res) => {
                         self.online_total_page = res.2;
+                        if self.current_order.uses_local_data() {
+                            self.current_order.apply(&mut res.0, descending, |it| it.chart.as_ref().unwrap());
+                        }
+                        res.0.retain(|it| {
+                            let c = it.chart.as_ref().unwrap();
+                            let rec = get_data()
+                                .charts
+                                .iter()
+                                .find(|l| c.info.id.is_some() && l.info.id == c.info.id)
+                                .and_then(|l| l.record.as_ref());
+                            match self.played_filter {
+                                1 => rec.is_none(),
+                                2 => rec.is_some(),
+                                3 => !rec.is_some_and(|r| r.full_combo),
+                                _ => true,
+                            }
+                        });
                         self.tabs.selected_mut().view.set(t, res.0);
                     }
                 }
@@ -1062,11 +1262,19 @@ impl Page for LibraryPage {
             match self.order_meta_menu.selected() {
                 0 => {
                     self.need_show_order_menu = true;
+                    self.order_meta_menu.set_selected(usize::MAX);
                 }
                 1 => {
-                    self.order_rev = !self.order_rev;
+                    self.order_direction = Some(!self.descending());
+                    self.note_page_order();
                     self.update_order_meta_menu_options();
                     self.order_meta_menu.set_selected(usize::MAX);
+                    self.on_order_update(s);
+                }
+                2 => {
+                    self.played_filter = (self.played_filter + 1) % 4;
+                    self.order_meta_menu.set_selected(usize::MAX);
+                    self.update_order_meta_menu_options();
                     self.on_order_update(s);
                 }
                 _ => {}
@@ -1074,7 +1282,7 @@ impl Page for LibraryPage {
         }
         if self.order_menu.changed() {
             self.current_order = self.order_menu_options[self.order_menu.selected()];
-            self.order_rev = matches!(self.current_order, ChartOrder::Default | ChartOrder::Rating);
+            self.note_page_order();
             self.order_meta_menu.set_selected(usize::MAX);
             self.update_order_meta_menu_options();
             self.on_order_update(s);
@@ -1187,10 +1395,19 @@ impl Page for LibraryPage {
         if self.online_pending_tos && get_data().terms_modified.is_some() {
             self.load_online();
         }
+        let descending = self.descending();
+        let expected_charts = self.current_fav_index.map_or(get_data().charts.len(), |index| get_data().collection_by_index(index).charts.len());
         let list = self.tabs.selected_mut();
         let view = &mut list.view;
+        let can_reorder = list.ty == ChartListType::Local
+            && self.current_order == ChartOrder::Default
+            && self.search_str.is_empty()
+            && self.played_filter == 0
+            && self.current_fav_index.is_none_or(|it| get_data().collection_by_index(it).is_owned())
+            && view.charts.as_ref().is_some_and(|charts| charts.len() == expected_charts + 1);
         if let Some((from, to)) = view.take_movement() {
-            if self.current_order != ChartOrder::Default && self.current_fav_index.is_none() {
+            if !can_reorder || from >= expected_charts || to >= expected_charts {
+                self.sync_local(s);
                 show_message(tl!("order-update-failed-sort")).error();
                 return Ok(());
             }
@@ -1199,8 +1416,7 @@ impl Page for LibraryPage {
                 let uuid = data.collection_uuids()[index];
                 let mut col = data.collection_info(&uuid).as_ref().clone();
                 let online = col.id.is_some();
-                let chart = col.charts.remove(from);
-                col.charts.insert(to, chart);
+                move_in_display_order(&mut col.charts, from, to, descending);
                 data.set_collection_info(&uuid, col)?;
                 let _ = save_data();
                 if online && !data.config.offline_mode {
@@ -1209,23 +1425,13 @@ impl Page for LibraryPage {
                     }
                 }
             } else {
-                if self.order_rev {
-                    let chart = data.charts.remove(data.charts.len() - from - 1);
-                    data.charts.insert(data.charts.len() - to, chart);
-                } else {
-                    let chart = data.charts.remove(from);
-                    data.charts.insert(to, chart);
-                }
+                move_in_display_order(&mut data.charts, from, to, descending);
                 let _ = save_data();
                 s.reload_local_charts();
             }
             show_message(tl!("order-updated")).ok();
         }
-        view.allow_edit(
-            list.ty == ChartListType::Local
-                && self.search_str.is_empty()
-                && self.current_fav_index.is_none_or(|it| get_data().collection_by_index(it).is_owned()),
-        );
+        view.allow_edit(can_reorder);
 
         if let Some(task) = &mut self.refresh_local_fav_task {
             if let Some(res) = task.take() {
@@ -1272,7 +1478,11 @@ impl Page for LibraryPage {
                 }
             }
         }
-        if let Some(config) = take_export() {
+        // The export slot is shared by every export flow; only claim it with
+        // an export of our own pending, or we would silently close the fd of
+        // a config another page is still waiting for.
+        let export_config = if self.export_paths.is_some() { take_export() } else { None };
+        if let Some(config) = export_config {
             fn export_inner(paths: Vec<String>, output: File, progress: Arc<AtomicU32>) -> Result<()> {
                 let charts = dir::charts()?;
                 let mut zip = zip::ZipWriter::new(BufWriter::new(output));
@@ -1410,6 +1620,14 @@ impl Page for LibraryPage {
         if chosen != ChartListType::Local {
             r.h -= 0.08;
         }
+        // Course controls have their own HUD slot, independent of list edits.
+        let course_rect = crate::hud::slot_or(
+            ui,
+            "library",
+            "course",
+            crate::hud::Cap(true, false, false),
+            Rect::new(-0.94, ui.content_rect().bottom() - 0.085, 0.20, 0.085),
+        );
         // HUD 自定义：谱面列表整体大框。只支持整体移动 / 缩放，
         // 里面的小格由容器尺寸自动排布（不单独拖动某一格）。
         const SLOT_LIST: crate::hud::SlotDef = crate::hud::SlotDef::centered("list", [0., 0., 1.67, 1.2], crate::hud::Cap(true, true, true));
@@ -1427,6 +1645,32 @@ impl Page for LibraryPage {
                 Ok(())
             })
         })?;
+        if !self.render_picker {
+            s.render_fader(ui, |ui| {
+                self.course_btn
+                    .render_text(ui, course_rect, t, if self.course_selection.is_some() { "退出" } else { "课题模式" }, 0.36, false);
+                if self.course_selection.is_some() {
+                    self.course_start.render_text(
+                        ui,
+                        Rect::new(course_rect.x, course_rect.y - 0.105, course_rect.w, course_rect.h),
+                        t,
+                        "开始游玩",
+                        0.36,
+                        false,
+                    );
+                    ui.text(format!("已选 {} / 3", self.course_selection.as_ref().unwrap().len()))
+                        .pos(course_rect.center().x, course_rect.y - 0.145)
+                        .anchor(0.5, 1.)
+                        .size(0.32)
+                        .draw();
+                } else {
+                    self.course_start.invalidate();
+                }
+            });
+        } else {
+            self.course_btn.invalidate();
+            self.course_start.invalidate();
+        }
         // HUD 自定义：右上按钮排（整体移动 / 缩放；排内按钮仍等距自动排列）。
         const SLOT_TOPBAR: crate::hud::SlotDef = crate::hud::SlotDef::centered("topbar", [0., 0., 0.09, 0.09], crate::hud::Cap(true, true, true));
         let bar = if crate::hud::has("library", "topbar") {
@@ -1443,7 +1687,8 @@ impl Page for LibraryPage {
                 r.x -= r.w;
 
                 // 多选模式操作按钮
-                if let Some(selected) = &mut self.tabs.selected_mut().view.multi_select {
+                let course_active = self.course_selection.is_some();
+                if let Some(selected) = self.tabs.selected_mut().view.multi_select.as_mut().filter(|_| !course_active) {
                     self.multi_operation_btn.render_shadow(ui, r, t, |ui, path| {
                         ui.fill_path(&path, WHITE);
                         let cr = r.feather(-0.01);
@@ -1463,7 +1708,7 @@ impl Page for LibraryPage {
                     let tw = ui.text(&text).size(0.5).measure().w;
                     let w = tw + 0.1;
                     // HUD 自定义：多选按钮（可单独拖动缩放）。
-                let sr = crate::hud::slot_or(ui, "library", "multi", crate::hud::Cap(true, true, true), Rect::new(r.x - w - 0.02, r.y, w, r.h));
+                    let sr = crate::hud::slot_or(ui, "library", "multi", crate::hud::Cap(true, true, true), Rect::new(r.x - w - 0.02, r.y, w, r.h));
                     self.multi_select_btn.render_shadow(ui, sr, t, |ui, path| {
                         ui.fill_path(&path, WHITE);
                         let ir = Rect::new(sr.x + 0.04, sr.center().y, 0., 0.).feather(0.025);
@@ -1542,47 +1787,49 @@ impl Page for LibraryPage {
                     self.order_meta_menu
                         .set_auto_adjust(Some(ui.screen_rect().nonuniform_feather(-0.03, -0.05)));
                     if self.tabs.selected().ty == ChartListType::Local {
-                        self.order_menu_options = vec![ChartOrder::Default, ChartOrder::Name, ChartOrder::Difficulty];
+                        self.order_menu_options = vec![
+                            ChartOrder::Default,
+                            ChartOrder::Name,
+                            ChartOrder::Composer,
+                            ChartOrder::Charter,
+                            ChartOrder::Difficulty,
+                            ChartOrder::Score,
+                            ChartOrder::Accuracy,
+                            ChartOrder::Unplayed,
+                        ];
                     } else {
-                        self.order_menu_options = vec![ChartOrder::Default, ChartOrder::Rating, ChartOrder::Name, ChartOrder::Difficulty];
+                        self.order_menu_options = vec![
+                            ChartOrder::Default,
+                            ChartOrder::Rating,
+                            ChartOrder::Name,
+                            ChartOrder::Composer,
+                            ChartOrder::Charter,
+                            ChartOrder::Difficulty,
+                            ChartOrder::Score,
+                            ChartOrder::Accuracy,
+                            ChartOrder::Unplayed,
+                        ];
                     }
                     self.order_meta_menu.set_bottom(true);
                     self.order_meta_menu.set_auto_dismiss(false);
                     self.update_order_meta_menu_options();
                     self.order_meta_menu.set_selected(usize::MAX);
-                    self.order_meta_menu.show(ui, t, Rect::new(or.x, or.bottom() + 0.02, 0.35, 0.2));
+                    self.order_meta_menu.show(ui, t, Rect::new(or.x, or.bottom() + 0.02, 0.4, 0.3));
                 }
 
-                let empty = self.search_str.is_empty();
-                r.w = 0.53;
-                r.x -= r.w + 0.02;
-                if empty {
-                    r.x += r.h;
-                    r.w -= r.h;
-                }
-                let (sr, ir) = {
-                    // HUD 自定义：搜索框（可单独拖动缩放）；文字跟随搜索框。
-                    let sr = crate::hud::slot_or(ui, "library", "search", crate::hud::Cap(true, true, true), r);
-                    self.search_btn.render_shadow(ui, sr, t, |ui, path| {
-                        ui.fill_path(&path, semi_black(0.4));
-                    });
-                    let mut r = sr.feather(-0.01);
-                    r.w = r.h;
-                    if !empty {
-                        ui.fill_rect(r, (*self.icons.close, r, ScaleType::Fit));
-                        self.search_clr_btn.set(ui, r);
-                        r.x += r.w;
-                    }
-                    ui.fill_rect(r, (*self.icons.search, r, ScaleType::Fit));
-                    (sr, r)
-                };
-                ui.text(&self.search_str)
-                    .pos(ir.right() + 0.01, sr.center().y)
-                    .anchor(0., 0.5)
-                    .no_baseline()
-                    .size(0.6)
-                    .max_width((sr.right() - ir.right() - 0.03).max(0.02))
-                    .draw();
+                r = super::search_bar::rect(r.x - 0.02, r.y, r.h, self.search_str.is_empty());
+                // Keep the library's existing HUD position while sharing its exact appearance with settings.
+                let sr = crate::hud::slot_or(ui, "library", "search", crate::hud::Cap(true, true, true), r);
+                super::search_bar::render(
+                    ui,
+                    &mut self.search_btn,
+                    &mut self.search_clr_btn,
+                    sr,
+                    t,
+                    &self.search_str,
+                    &self.icons.search,
+                    &self.icons.close,
+                );
             });
         }
         if chosen != ChartListType::Local {
@@ -1591,13 +1838,7 @@ impl Page for LibraryPage {
                 // HUD 自定义：页码与翻页按钮（切到在线/热门分页后即可编辑）。
                 let cx = r.center().x;
                 let py = r.bottom() + 0.034;
-                let pager = crate::hud::slot_or(
-                    ui,
-                    "library",
-                    "pager",
-                    crate::hud::Cap(true, false, false),
-                    Rect::new(cx - 0.25, py, 0.5, 0.06),
-                );
+                let pager = crate::hud::slot_or(ui, "library", "pager", crate::hud::Cap(true, false, false), Rect::new(cx - 0.25, py, 0.5, 0.06));
                 ui.text(tl!("page", "current" => self.current_page + 1, "total" => total_page))
                     .pos(pager.center().x, pager.y)
                     .anchor(0.5, 0.)
@@ -1628,12 +1869,13 @@ impl Page for LibraryPage {
                     .unwrap_or(usize::MAX),
             );
             self.order_menu
-                .set_options(self.order_menu_options.iter().map(|it| it.label().into_owned()).collect());
+                .set_options(self.order_menu_options.iter().map(|&it| self.order_label(it).into_owned()).collect());
 
             let mut r = self.order_meta_menu.rect();
             r.w = 0.3;
             r.x -= r.w + 0.02;
-            r.h = 0.4;
+            r.h = (self.order_menu_options.len() as f32 * 0.09).min(0.72);
+            self.order_menu.set_auto_adjust(Some(ui.screen_rect().feather(-0.03)));
             self.order_menu.show(ui, t, r);
         }
         self.multi_select_menu.render(ui, t, 1.);
@@ -1679,6 +1921,9 @@ impl Page for LibraryPage {
     }
 
     fn next_scene(&mut self, _s: &mut SharedState) -> NextScene {
+        if let Some(next) = self.course_next.take() {
+            return next;
+        }
         self.tabs.selected_mut().view.next_scene().unwrap_or_default()
     }
 }

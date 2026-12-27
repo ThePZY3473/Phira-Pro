@@ -29,6 +29,27 @@ use std::{
 
 pub static NEED_UPDATE: AtomicBool = AtomicBool::new(false);
 
+/// Deletes a local chart from disk and from `Data::charts`, then marks the chart
+/// list for refresh.
+///
+/// Idempotent: a chart that has already been removed (or was never on disk) is
+/// simply skipped.
+pub fn delete_local_chart(path: &str) -> Result<()> {
+    let chart_dir = format!("{}/{}", dir::charts()?, path);
+    if Path::new(&chart_dir).exists() {
+        std::fs::remove_dir_all(chart_dir)?;
+    }
+    {
+        let data = get_data_mut();
+        if let Some(index) = data.find_chart_by_path(path) {
+            data.charts.remove(index);
+        }
+    }
+    save_data()?;
+    NEED_UPDATE.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 const CHART_PADDING: f32 = 0.013;
 const BACK_FADE_IN_TIME: f32 = 0.2;
 
@@ -110,6 +131,14 @@ pub struct ChartsView {
     movement: Option<(usize, usize)>,
 
     pub multi_select: Option<Vec<ChartRef>>,
+    pub selection_limit: Option<usize>,
+    /// Embedded browsers reuse these exact cards but select without navigating.
+    pub select_on_click: bool,
+    /// In a selection-only picker a long press opens chart settings without starting gameplay.
+    pub selection_only: bool,
+    pub picked: Option<ChartItem>,
+    pub highlighted: Option<ChartRef>,
+    pub fixed_layout: Option<(u32, f32)>,
 }
 
 impl ChartsView {
@@ -142,6 +171,12 @@ impl ChartsView {
             movement: None,
 
             multi_select: None,
+            selection_limit: None,
+            select_on_click: false,
+            selection_only: false,
+            picked: None,
+            highlighted: None,
+            fixed_layout: None,
         }
     }
 
@@ -215,11 +250,20 @@ impl ChartsView {
             return Ok(false);
         }
         let mut movement = None;
+        let mut selection_detail = None;
         if let Some(charts) = &mut self.charts {
             for (id, item) in charts.iter_mut().enumerate() {
                 if let Some(chart) = &item.chart {
                     if item.btn.touch(touch, t) {
                         item.long_touch.reset();
+                        if self.select_on_click {
+                            button_hit();
+                            self.picked = Some(chart.clone());
+                            if !self.selection_only {
+                                self.highlighted = Some(chart.to_bare_ref());
+                            }
+                            return Ok(true);
+                        }
                         if let Some(after) = self.edit_move_state.take() {
                             button_hit();
                             movement = Some((id, after));
@@ -238,6 +282,14 @@ impl ChartsView {
                                 }
                             });
                             if !removed {
+                                if self.selection_limit.is_some_and(|limit| sel.len() >= limit) {
+                                    show_message("课题只能选择三首曲目，请先取消一首").warn();
+                                    continue;
+                                }
+                                if self.selection_limit.is_some() && r.find_local_path()?.is_none() {
+                                    show_message("请先下载此谱面，再加入课题").warn();
+                                    continue;
+                                }
                                 sel.push(r);
                             }
                             continue;
@@ -289,6 +341,14 @@ impl ChartsView {
                         return Ok(true);
                     }
                     let long_fired = item.btn.long_touch(touch, t, &mut item.long_touch);
+                    // A pointer event can arrive on the exact frame the hold
+                    // threshold is crossed, before `update_long_touch` runs.
+                    // Handle that path too, or the hold is consumed and the
+                    // chart can only be selected by tapping.
+                    if self.selection_only && self.multi_select.is_none() && long_fired {
+                        selection_detail = Some(id);
+                        break;
+                    }
                     if self.allow_multi_select && self.multi_select.is_none() && long_fired {
                         self.scroll.y_scroller.halt();
                         self.editing_chart = Some(id);
@@ -307,12 +367,19 @@ impl ChartsView {
                         return Ok(true);
                     }
                 } else if item.btn.touch(touch, t) {
+                    if self.multi_select.is_some() || CHOOSE_COVER.load(Ordering::Relaxed) {
+                        return Ok(true);
+                    }
                     self.editing_chart = None;
                     self.edit_move_state = None;
                     button_hit_large();
                     self.clicked_special = true;
                 }
             }
+        }
+        if let Some(id) = selection_detail {
+            self.open_selection_detail(id, t);
+            return Ok(true);
         }
         if let Some((id, after)) = movement {
             let has_header = self.has_header();
@@ -332,6 +399,36 @@ impl ChartsView {
         Ok(false)
     }
 
+    fn open_selection_detail(&mut self, id: usize, t: f32) {
+        self.scroll.y_scroller.halt();
+        self.editing_chart = Some(id);
+        let item = &mut self.charts.as_mut().unwrap()[id];
+        let chart = item.chart.as_ref().unwrap().clone();
+        item.btn.inner.cancel();
+        item.long_touch.reset();
+        let local_path = chart
+            .local_path
+            .clone()
+            .or_else(|| chart.info.id.map(|id| format!("download/{id}")))
+            .filter(|path| dir::charts().ok().is_some_and(|dir| Path::new(&format!("{dir}/{path}")).exists()));
+        let mods = local_path
+            .as_ref()
+            .and_then(|path| get_data().charts.iter().find(|it| &it.local_path == path).map(|it| it.mods))
+            .unwrap_or_default();
+        let mut scene = SongScene::new(chart.clone(), local_path, Arc::clone(&self.icons), self.rank_icons.clone(), mods);
+        scene.prevent_play();
+        self.transit = Some(TransitState {
+            id: id as _,
+            rect: None,
+            chart,
+            start_time: t,
+            next_scene: Some(NextScene::Overlay(Box::new(scene))),
+            back: false,
+            done: false,
+            delete: false,
+        });
+    }
+
     fn has_header(&self) -> bool {
         self.charts.as_ref().is_some_and(|it| it.first().is_some_and(|item| item.chart.is_none()))
     }
@@ -340,12 +437,17 @@ impl ChartsView {
         let refreshed = self.can_refresh && self.scroll.y_scroller.pulled;
         self.chart_menu.update(t);
         self.scroll.update(t);
-        if self.allow_multi_select && self.multi_select.is_none() {
+        let mut selection_detail = None;
+        if (self.allow_multi_select || self.selection_only) && self.multi_select.is_none() {
             if let Some(charts) = &mut self.charts {
                 for (id, item) in charts.iter_mut().enumerate() {
                     if item.chart.is_some() && item.btn.update_long_touch(t, &mut item.long_touch) {
                         self.scroll.y_scroller.halt();
                         self.editing_chart = Some(id);
+                        if self.selection_only {
+                            selection_detail = Some(id);
+                            break;
+                        }
                         let mut options = vec![tl!("select").into_owned()];
                         if self.allow_edit {
                             options.extend([
@@ -362,6 +464,9 @@ impl ChartsView {
                     }
                 }
             }
+        }
+        if let Some(id) = selection_detail {
+            self.open_selection_detail(id, t);
         }
         if self.chart_menu.changed() {
             let has_header = self.has_header();
@@ -396,23 +501,10 @@ impl ChartsView {
             transit.chart.illu.settle(t);
             if t > transit.start_time + transit_time().unwrap_or_default() {
                 if transit.back {
-                    if transit.delete {
-                        let data = get_data_mut();
-                        let item = &self.charts.as_ref().unwrap()[transit.id as usize];
-                        let path = if let Some(path) = &item.chart.as_ref().unwrap().local_path {
-                            path.clone()
-                        } else {
-                            format!("download/{}", item.chart.as_ref().unwrap().info.id.unwrap())
-                        };
-                        std::fs::remove_dir_all(format!("{}/{path}", dir::charts()?))?;
-
-                        if let Some(chart) = data.find_chart_by_path(path.as_str()) {
-                            data.charts.remove(chart);
-                        }
-
-                        save_data()?;
-                        NEED_UPDATE.store(true, Ordering::SeqCst);
-                    } else {
+                    // On delete, SongScene has already removed the chart and
+                    // the list may have been reloaded since, so `transit.id`
+                    // no longer reliably points at the deleted item.
+                    if !transit.delete {
                         self.back_fade_in = Some((transit.id, t));
                     }
                     self.transit = None;
@@ -437,6 +529,10 @@ impl ChartsView {
         // HUD 自定义：谱面列表的「列数 / 格高」由设置覆盖（默认值与原来一致）。
         self.row_num = crate::hud::param("library", "cols", 4.).round().clamp(1., 12.) as u32;
         self.row_height = crate::hud::param("library", "row_h", 0.3).clamp(0.12, 0.6);
+        if let Some((columns, height)) = self.fixed_layout {
+            self.row_num = columns;
+            self.row_height = height;
+        }
         let content_size = (r.w, r.h);
         let range = self.charts_display_range(content_size);
         let Some(charts) = &mut self.charts else {
@@ -494,7 +590,7 @@ impl ChartsView {
                                         let chart_ref = chart.to_bare_ref();
                                         set.iter().position(|it| it == &chart_ref)
                                     });
-                                    if selected.is_some() {
+                                    if selected.is_some() || self.highlighted.as_ref().is_some_and(|r| r == &chart.to_bare_ref()) {
                                         ui.fill_path(&r.feather(0.008).rounded(0.003), selected_color);
                                     }
 

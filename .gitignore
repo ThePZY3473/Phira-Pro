@@ -1,15 +1,11 @@
 inner.rs
-/assets/blockarea
 
 /target
-/assets/font.ttf
+__pycache__/
 /cache
 /data
 /.cargo
 /config.txt
-/assets/background.jpg
-/assets/res
-/monitor-config.yml
 /.vscode
 
 /prpr-avc/static-lib
@@ -32,9 +28,13 @@ inner.rs
 /prpr.scent
 /.cargo
 
+# 制谱器前端由 build_support/editor_assets.rs 按固定清单拉取上游后生成
+/assets/rpen-editor/
+
 # Test
 
 /test
+/Screenshot_*.png
 /log*
 /build_event_debug.sh
 
@@ -45,4 +45,22 @@ inner.rs
 
 
 vendor/
-docs/
+!vendor/
+vendor/*
+/docs/*
+!/docs/development/
+!/docs/plugins/
+
+# Android：壳工程源码入库；忽略 Gradle 构建输出与签名密钥（密钥走 CI Secret）
+/phira-android/.gradle/
+/phira-android/local.properties
+/phira-android/build/
+/phira-android/app/build/
+/phira-android/*.keystore
+/phira-android/*.jks
+/phira-android/keystore.properties
+/phira-android/decoded-apk-*/
+/phira-android/native-libs/
+/phira-android/signed-apks/
+/phira-android/apktool_*.jar
+/phira-android/build-apk.ps1

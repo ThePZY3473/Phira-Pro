@@ -5,7 +5,6 @@ detail = 詳細資訊
 
 new-best = 新紀錄
 max-combo = 最大連擊數
-rks-delta = RKS變化
 accuracy = 準確率
 error = 誤差
 
@@ -19,3 +18,5 @@ still-uploading = 仍在上傳成績，請稍候…
 
 apply-offset = 套用偏移
 offset-applied = 已套用建議偏移
+
+play-settings = 本局判定與玩法

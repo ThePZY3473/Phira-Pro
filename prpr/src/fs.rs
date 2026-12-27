@@ -123,7 +123,7 @@ impl FileSystem for ExternalFileSystem {
 }
 
 #[derive(Clone)]
-pub struct ZipFileSystem(pub Arc<Mutex<ZipArchive<Cursor<Vec<u8>>>>>, String);
+pub struct ZipFileSystem(pub Arc<Mutex<ZipArchive<Cursor<Vec<u8>>>>>, String, Option<u64>);
 
 impl ZipFileSystem {
     pub fn new(bytes: Vec<u8>) -> Result<Self> {
@@ -133,7 +133,12 @@ impl ZipFileSystem {
             .filter(|it| it.ends_with('/') && it.find('/') == Some(it.len() - 1))
             .collect::<Vec<_>>();
         let root = if root_dirs.len() == 1 { root_dirs[0].to_owned() } else { String::new() };
-        Ok(Self(Arc::new(Mutex::new(zip)), root))
+        Ok(Self(Arc::new(Mutex::new(zip)), root, None))
+    }
+
+    pub fn with_entry_limit(mut self, bytes: u64) -> Self {
+        self.2 = Some(bytes);
+        self
     }
 }
 
@@ -142,11 +147,18 @@ impl FileSystem for ZipFileSystem {
     async fn load_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let arc = Arc::clone(&self.0);
         let path = concat_string!(self.1, path);
+        let limit = self.2;
         spawn_task(move || {
             let mut zip = arc.lock().unwrap();
             let mut entry = zip.by_name(&path)?;
             let mut res = Vec::new();
-            entry.read_to_end(&mut res)?;
+            if let Some(limit) = limit {
+                anyhow::ensure!(entry.size() <= limit, "archive entry exceeds size limit");
+                entry.take(limit.saturating_add(1)).read_to_end(&mut res)?;
+                anyhow::ensure!(res.len() as u64 <= limit, "archive entry exceeds size limit");
+            } else {
+                entry.read_to_end(&mut res)?;
+            }
             Ok(res)
         })
         .await
@@ -162,7 +174,7 @@ impl FileSystem for ZipFileSystem {
             .lock()
             .unwrap()
             .file_names()
-            .filter(|it| it.strip_prefix(&self.1).is_some_and(|it| !it.contains('/')))
+            .filter_map(|it| it.strip_prefix(&self.1).filter(|it| !it.is_empty() && !it.contains('/')))
             .map(str::to_owned)
             .collect())
     }
@@ -296,6 +308,50 @@ fn info_from_csv(text: &str) -> Result<ChartInfo> {
     info_from_kv(headers.iter().zip(&record).map(|(key, value)| (key.as_str(), value.to_owned())), true)
 }
 
+/// These JSON files contain block data, not playable charts.
+pub(crate) fn is_block_area_sidecar(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    name == "blockarealist.json" || name.ends_with(".blockarealist.json")
+}
+
+/// Some chart exports are PEC text that was saved with a `.json` extension.
+/// PEC is line based: the first line is the offset in milliseconds and the body
+/// always carries at least one `bp` timing point, so a JSON document (which
+/// starts with `{`) can never pass this probe.
+fn is_pec_text(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(crate::parse::json_bytes(bytes)) else {
+        return false;
+    };
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(offset) = lines.next() else {
+        return false;
+    };
+    if !offset.parse::<f32>().is_ok_and(|it| it.is_finite()) {
+        return false;
+    }
+    text.lines().map(str::trim).any(|line| line.split_whitespace().next() == Some("bp"))
+}
+
+async fn is_chart_file(fs: &mut dyn FileSystem, path: &str) -> Result<bool> {
+    if is_block_area_sidecar(path) {
+        return Ok(false);
+    }
+    let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("json") => {
+            // Skip notes and events without allocating a second JSON tree.
+            #[derive(Deserialize)]
+            struct ChartProbe {
+                #[serde(rename = "judgeLineList")]
+                _lines: Vec<serde::de::IgnoredAny>,
+            }
+            let bytes = fs.load_file(path).await?;
+            Ok(serde_json::from_slice::<ChartProbe>(crate::parse::json_bytes(&bytes)).is_ok() || is_pec_text(&bytes))
+        }
+        _ => Ok(true), // Explicit PEC/PBC paths retain their existing handling.
+    }
+}
+
 pub async fn fix_info(fs: &mut dyn FileSystem, info: &mut ChartInfo) -> Result<()> {
     fix_info_with(fs, info, false).await
 }
@@ -309,9 +365,15 @@ pub async fn fix_info_with(fs: &mut dyn FileSystem, info: &mut ChartInfo, infer_
     async fn get(fs: &mut dyn FileSystem, path: &mut String) -> Result<Option<String>> {
         Ok(if fs.exists(path).await? { Some(std::mem::take(path)) } else { None })
     }
-    let mut chart = get(fs, &mut info.chart).await?;
+    let mut chart = if fs.exists(&info.chart).await? && is_chart_file(fs, &info.chart).await? {
+        Some(info.chart.clone())
+    } else {
+        None
+    };
     let mut music = get(fs, &mut info.music).await?;
     let mut illustration = get(fs, &mut info.illustration).await?;
+    let mut infer_music = true;
+    let mut note_sounds = std::collections::HashSet::new();
     fn put(desc: &str, status: &mut Option<String>, value: String) {
         if status.as_ref() == Some(&value) {
             return;
@@ -322,20 +384,40 @@ pub async fn fix_info_with(fs: &mut dyn FileSystem, info: &mut ChartInfo, infer_
             *status = Some(value);
         }
     }
-    for file in fs.list_root().context("cannot list files")? {
-        if let Some((_, ext)) = file.rsplit_once('.') {
-            match ext.to_ascii_lowercase().as_str() {
-                "json" | "pec" => {
-                    put("charts", &mut chart, file);
-                }
-                _ => {}
+    if chart.is_none() {
+        let mut files = fs.list_root().context("cannot list files")?;
+        files.sort_by_cached_key(|path| {
+            let name = path.to_ascii_lowercase();
+            (name.starts_with("autosave_"), name)
+        });
+        for file in files {
+            if file
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("pec"))
+                && is_chart_file(fs, &file).await?
+            {
+                chart = Some(file);
+                break;
             }
         }
     }
     if let Some(chart) = &chart {
         info.chart = chart.to_owned();
         if let Ok(s) = String::from_utf8(fs.load_file(&info.chart).await?) {
-            if let Ok(mut value) = serde_json::from_str::<Value>(&s) {
+            if let Ok(mut value) = serde_json::from_slice::<Value>(crate::parse::json_bytes(s.as_bytes())) {
+                infer_music = value["META"].get("song").is_none();
+                for line in value["judgeLineList"].as_array().into_iter().flatten() {
+                    for note in line["notes"].as_array().into_iter().flatten() {
+                        for key in ["hitsound", "hitSound"] {
+                            if let Some(name) = note[key].as_str() {
+                                note_sounds.insert(name.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+                if !infer_music && music.is_none() {
+                    info.music.clear();
+                }
                 #[derive(Deserialize)]
                 struct RPEMeta {
                     name: String,
@@ -345,6 +427,16 @@ pub async fn fix_info_with(fs: &mut dyn FileSystem, info: &mut ChartInfo, infer_
                     composer: Option<String>,
                     illustration: Option<String>,
                     song: String,
+                }
+                if music.is_none() {
+                    if let Some(path) = value["META"]["song"].as_str() {
+                        music = get(fs, &mut path.to_owned()).await?;
+                    }
+                }
+                if illustration.is_none() {
+                    if let Some(path) = value["META"]["background"].as_str() {
+                        illustration = get(fs, &mut path.to_owned()).await?;
+                    }
                 }
                 if let Ok(mut meta) = serde_json::from_value::<RPEMeta>(value["META"].take()) {
                     if infer_meta {
@@ -375,7 +467,10 @@ pub async fn fix_info_with(fs: &mut dyn FileSystem, info: &mut ChartInfo, infer_
         if let Some((_, ext)) = file.rsplit_once('.') {
             match ext.to_ascii_lowercase().as_str() {
                 "mp3" | "ogg" | "wav" | "flac" | "aac" => {
-                    put("music files", &mut music, file);
+                    let normalized = file.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+                    if infer_music && !note_sounds.contains(&normalized) {
+                        put("music files", &mut music, file);
+                    }
                 }
                 "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "avif" | "ppm" => {
                     put("illustrations", &mut illustration, file);
@@ -431,4 +526,68 @@ pub fn fs_from_file(path: &Path) -> Result<Box<dyn FileSystem + Send + Sync + 's
 
 pub fn fs_from_assets(name: impl Into<String>) -> Result<Box<dyn FileSystem + Send + Sync + 'static>> {
     Ok(Box::new(AssetsFileSystem(name.into())))
+}
+
+#[cfg(test)]
+mod music_inference_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn chart_sounds_do_not_replace_missing_or_explicitly_empty_music() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            for song in [None, Some(""), Some("missing.wav")] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut chart = json!({"META":{},"BPMList":[{"bpm":120,"startTime":[0,0,1]}],"judgeLineList":[{"notes":[{"hitSound":"cue.wav"}]}]});
+                if let Some(song) = song {
+                    chart["META"]["song"] = json!(song);
+                }
+                std::fs::write(directory.path().join("chart.json"), serde_json::to_vec(&chart).unwrap()).unwrap();
+                std::fs::write(directory.path().join("cue.wav"), b"test sound").unwrap();
+                std::fs::write(directory.path().join("music.wav"), b"test music").unwrap();
+                let mut fs = ExternalFileSystem(Arc::new(crate::dir::Dir::new(directory.path()).unwrap()));
+                let mut info = ChartInfo::default();
+                fix_info_with(&mut fs, &mut info, true).await.unwrap();
+                assert_eq!(info.music, if song.is_none() { "music.wav" } else { "" });
+                chart["META"]["song"] = json!("cue.wav");
+                std::fs::write(directory.path().join("chart.json"), serde_json::to_vec(&chart).unwrap()).unwrap();
+                let mut info = ChartInfo::default();
+                fix_info_with(&mut fs, &mut info, true).await.unwrap();
+                assert_eq!(info.music, "cue.wav", "an explicit valid music binding takes precedence");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod chart_probe_tests {
+    use super::*;
+
+    const PEC_TEXT: &str = "115\nbp 0.000 120.000\n# 120.0\n1\n2\n";
+
+    #[test]
+    fn pec_text_is_recognized_without_a_json_tree() {
+        assert!(is_pec_text(PEC_TEXT.as_bytes()));
+        assert!(is_pec_text("\u{feff}0\r\nbp 0.0 120.0\r\n".as_bytes()), "BOM and CRLF exports are accepted");
+        assert!(!is_pec_text(br#"{"judgeLineList":[]}"#), "JSON charts keep their JSON probe");
+        assert!(!is_pec_text(b""), "empty files are not charts");
+        assert!(!is_pec_text(b"115\n1\n2\n"), "a PEC body needs a timing point");
+        assert!(!is_pec_text(b"not a number\nbp 0.0 120.0\n"), "the offset line must be numeric");
+    }
+
+    #[test]
+    fn json_extension_pec_chart_is_found_and_imported() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("chart.json"), PEC_TEXT).unwrap();
+            std::fs::write(directory.path().join("music.wav"), b"test music").unwrap();
+            let mut fs = ExternalFileSystem(Arc::new(crate::dir::Dir::new(directory.path()).unwrap()));
+            let mut info = ChartInfo::default();
+            info.chart = "chart.json".to_owned();
+            fix_info_with(&mut fs, &mut info, false).await.unwrap();
+            assert_eq!(info.chart, "chart.json");
+            assert_eq!(info.music, "music.wav", "the PEC chart still gets its music bound");
+        });
+    }
 }

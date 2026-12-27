@@ -1,6 +1,9 @@
-use super::{chart::ChartSettings, object::CtrlObject, Anim, AnimFloat, BpmList, Matrix, Note, Object, Point, RenderConfig, Resource, Vector, FADEOUT_TIME};
+use super::{
+    chart::ChartSettings, object::CtrlObject, Anim, AnimFloat, BpmList, Matrix, Note, Object, Point, RenderConfig, Resource, Vector, FADEOUT_TIME,
+};
 use crate::{
     ext::{get_viewport, NotNanExt, SafeTexture},
+    info::ChartFormat,
     judge::JudgeStatus,
     ui::Ui,
 };
@@ -107,6 +110,33 @@ pub struct JudgeLineCache {
 }
 
 impl JudgeLineCache {
+    pub fn with_companion<T: Clone>(notes: &mut [Note], companion: &mut Vec<T>) -> Self {
+        // Sort through one shared permutation so original Hold tails/hitsounds
+        // cannot become attached to a different note after conversion.
+        let mut order: Vec<usize> = (0..notes.len()).collect();
+        order.sort_by_cached_key(|&i| {
+            let n = &notes[i];
+            (n.plain(), !n.above, n.speed.not_nan(), ((n.height + n.object.translation.1.now() as f64) * n.speed).not_nan())
+        });
+        *companion = order.iter().map(|&i| companion[i].clone()).collect();
+        let mut current: Vec<usize> = (0..notes.len()).collect();
+        let mut positions = current.clone();
+        for (dst, &original) in order.iter().enumerate() {
+            let src = positions[original];
+            notes.swap(dst, src);
+            current.swap(dst, src);
+            positions[current[dst]] = dst;
+            positions[current[src]] = src;
+        }
+        let mut cache = Self {
+            update_order: Vec::new(),
+            not_plain_count: 0,
+            above_indices: Vec::new(),
+            below_indices: Vec::new(),
+        };
+        cache.reset(notes);
+        cache
+    }
     pub fn new(notes: &mut [Note]) -> Self {
         // 用 `sort_by_cached_key`：排序键只求值一次，避免在 O(n log n) 次比较里反复调用
         // `plain()` / `now()` —— 数百万音符下这能省下数亿次函数调用。
@@ -279,22 +309,36 @@ impl JudgeLine {
     }
 
     pub fn fetch_pos(&self, res: &Resource, lines: &[JudgeLine]) -> Vector {
+        self.fetch_pos_at_aspect(res.aspect_ratio, lines)
+    }
+
+    /// CPU-only counterpart shared with offline input analysis.
+    pub fn fetch_pos_at_aspect(&self, aspect: f32, lines: &[JudgeLine]) -> Vector {
+        let mut translation = self.object.translation.now();
+        translation.y /= aspect;
         if let Some(parent) = self.parent {
             let parent = &lines[parent];
-            let parent_translation = parent.fetch_pos(res, lines);
-            return parent_translation + Rotation2::new(parent.fetch_rot(lines).to_radians()) * self.object.now_translation(res);
+            let parent_translation = parent.fetch_pos_at_aspect(aspect, lines);
+            return parent_translation + Rotation2::new(parent.fetch_rot(lines).to_radians()) * translation;
         }
-        self.object.now_translation(res)
+        translation
     }
 
     pub fn now_transform(&self, res: &Resource, lines: &[JudgeLine]) -> Matrix {
+        self.transform_at_aspect(res.aspect_ratio, lines)
+    }
+
+    pub fn transform_at_aspect(&self, aspect: f32, lines: &[JudgeLine]) -> Matrix {
         Rotation2::new(self.fetch_rot(lines).to_radians())
             .to_homogeneous()
-            .append_translation(&self.fetch_pos(res, lines))
+            .append_translation(&self.fetch_pos_at_aspect(aspect, lines))
     }
 
     pub fn render(&self, ui: &mut Ui, res: &mut Resource, lines: &[JudgeLine], bpm_list: &mut BpmList, settings: &ChartSettings, id: usize) {
-        let alpha = self.object.alpha.now_opt().unwrap_or(1.0) * res.alpha;
+        let mut alpha = self.object.alpha.now_opt().unwrap_or(1.0) * res.alpha;
+        if res.info.format == Some(ChartFormat::Pgr) {
+            alpha = alpha.max(0.0);
+        }
         let color = self.color.now_opt();
         let line_scaled = (self.object.scale.1.now() - 1.).abs() > 1e-4;
         res.with_model(self.now_transform(res, lines), |res| {
@@ -312,9 +356,25 @@ impl JudgeLine {
                         // 判定线调试：本该淡出的线抬到至少 0.15 保留淡影。
                         color.a = parse_alpha(color.a, alpha.max(0.0), 0.15, res.config.chart_debug_line);
                         let len = res.info.line_length;
+                        if res.config.line_elision
+                            && crate::render_elision::try_skip_cpu_line(
+                                len,
+                                line_scaled,
+                                color,
+                                res.config.chart_debug || res.config.chart_debug_line,
+                            )
+                        {
+                            return;
+                        }
                         draw_line(-len, 0., len, 0., if line_scaled { 0.0076 } else { 0.01 }, color);
                     }
-                    JudgeLineKind::Texture(texture, _) => {
+                    JudgeLineKind::Texture(texture, path) => {
+                        // These RPE texture names are area markers consumed by the
+                        // block-area compositor; drawing their source PNGs
+                        // would reveal the encoding texture over the rendered zone.
+                        if super::rpe_block::marker_kind(path).is_some() {
+                            return;
+                        }
                         let mut color = color.unwrap_or(WHITE);
                         color.a = alpha.max(0.0);
                         if color.a == 0.0 {
@@ -455,7 +515,9 @@ impl JudgeLine {
             ];
             let height_above = p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) * res.aspect_ratio;
             let height_below = -p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) * res.aspect_ratio;
-            let agg = res.config.aggressive || self.notes.len() > EXTREME_LINE_NOTES;
+            let agg = !res.projected_chart
+                && !(res.config.practice_active && res.config.practice.view.active())
+                && (res.config.aggressive || self.notes.len() > EXTREME_LINE_NOTES);
             for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| it.above) {
                 note.render(res, &mut config, bpm_list);
             }
@@ -464,7 +526,7 @@ impl JudgeLine {
                     continue;
                 }
                 let speed = self.notes[*index].speed;
-                let limit = height_above as f64 / speed;
+                let limit = if speed == 0. { f64::INFINITY } else { height_above as f64 / speed };
                 for note in self.notes[*index..].iter() {
                     if !note.above || speed != note.speed {
                         break;
@@ -484,7 +546,7 @@ impl JudgeLine {
                         continue;
                     }
                     let speed = self.notes[*index].speed;
-                    let limit = height_below as f64 / speed;
+                    let limit = if speed == 0. { f64::INFINITY } else { height_below as f64 / speed };
                     for note in self.notes[*index..].iter() {
                         if speed != note.speed {
                             break;

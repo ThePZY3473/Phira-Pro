@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "derive": {
+    "src/ui/mod-runtime.upstream.mjs": "src/ui/mod-runtime.mjs"
+  },
+  "base": {
+    "src/ui/mod-runtime.mjs": {
+      "bytes": 16832,
+      "crc32": "d6c8347e"
+    }
+  }
+}

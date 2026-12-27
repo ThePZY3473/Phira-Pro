@@ -180,7 +180,9 @@ pub fn render_chart_info(ui: &mut Ui, edit: &mut ChartInfoEdit, width: f32) -> (
         }));
 
         ui.dx(0.01);
+        let old_force_aspect_ratio = info.force_aspect_ratio;
         let r = ui.checkbox(tl!("force-aspect-ratio"), &mut info.force_aspect_ratio);
+        edit.updated |= old_force_aspect_ratio != info.force_aspect_ratio;
         dy!(r.h + s);
         ui.dx(-0.01);
 
@@ -204,6 +206,14 @@ pub fn render_chart_info(ui: &mut Ui, edit: &mut ChartInfoEdit, width: f32) -> (
             const OPTIONS: [Option<bool>; 3] = [None, Some(true), Some(false)];
             let next = OPTIONS.iter().cycle().skip_while(|&&x| x != info.use_rpe_170_speed).nth(1).unwrap();
             info.use_rpe_170_speed = *next;
+            edit.updated = true;
+        }
+        dy!(r.h + s);
+
+        let r = ui.text(tl!("rpen-features")).size(0.47).anchor(1., 0.).draw();
+        let r = Rect::new(0.02, r.y - 0.01, r.h + 0.02, r.h + 0.02);
+        if ui.button("rpenfeatures", r, if info.use_rpen.unwrap_or(true) { "\u{2713}" } else { "" }.to_owned()) {
+            info.use_rpen = Some(!info.use_rpen.unwrap_or(true));
             edit.updated = true;
         }
         dy!(r.h + s);

@@ -1,10 +1,38 @@
+pub mod audio;
 pub mod bin;
+pub mod chart_video;
 pub mod config;
 pub mod core;
+pub mod course;
+pub mod diagnostics;
+#[cfg(any(target_os = "ios", test))]
+mod display_timing;
 pub mod dir;
 pub mod ext;
+pub mod extensions;
+#[cfg(any(target_os = "ios", test))]
+mod file_import;
 pub mod fs;
 pub mod info;
+pub mod input_capture;
+pub mod hotkeys;
+pub mod loading_cpu;
+pub mod loading_work;
+pub mod practice;
+pub mod pass_rate;
+pub mod render_elision;
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod desktop_pacing;
+
+#[cfg(target_os = "linux")]
+pub mod desktop_memory;
+
+#[cfg(target_os = "linux")]
+pub mod desktop_priority;
+
+#[cfg(target_os = "ios")]
+pub mod frame_pacing;
 
 /// 把宽高比格式化成人类可读的比例形式，例如 `16:9`、`4:3`、`21:9`。
 ///
@@ -80,13 +108,10 @@ pub mod scene;
 pub mod task;
 pub mod time;
 pub mod ui;
+pub mod viewport;
 
 #[cfg(feature = "log")]
 pub mod log;
-
-#[rustfmt::skip]
-#[cfg(record)]
-pub mod inner;
 
 pub use scene::Main;
 
@@ -95,6 +120,7 @@ pub fn build_conf() -> macroquad::window::Conf {
         window_title: "Phira".to_string(),
         window_width: 973,
         window_height: 608,
+
         ..Default::default()
     }
 }

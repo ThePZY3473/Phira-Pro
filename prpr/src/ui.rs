@@ -1,4 +1,17 @@
 //! UI utilities.
+mod fps;
+mod judgement_grid;
+pub use fps::draw_fps_overlay;
+pub use judgement_grid::{draw_judgement_grid, grade_cells, judgement_grid_area, judgement_grid_layout, judgement_panel_left, GradeLayout};
+
+/// The existing gameplay pause mark, sized to an icon rectangle.
+pub fn draw_pause_icon(ui: &mut Ui, r: macroquad::prelude::Rect, color: macroquad::prelude::Color) {
+    let w = (r.w / 3.).min(r.h / 3.2);
+    let h = w * 3.2;
+    let bar = macroquad::prelude::Rect::new(r.center().x - w * 1.5, r.center().y - h / 2., w, h);
+    ui.fill_rect(bar, color);
+    ui.fill_rect(macroquad::prelude::Rect::new(bar.x + w * 2., bar.y, w, h), color);
+}
 prpr_l10n::tl_file!("scene" ttl);
 mod billboard;
 pub use billboard::{BillBoard, Message, MessageHandle, MessageKind};
@@ -23,9 +36,11 @@ mod shadow;
 pub use shadow::*;
 
 mod text;
-pub use text::{DrawText, TextPainter};
+mod font_atlas_pool;
+pub use text::{parse_font, set_multilingual_fallback, DrawText, TextPainter};
 
 pub use glyph_brush::ab_glyph::FontArc;
+pub use glyph_brush::ab_glyph;
 
 use crate::{
     core::{Matrix, Point, Vector},
@@ -55,14 +70,20 @@ use std::{
 
 pub static PREFER_REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 pub static UI_SFX_VOLUME: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+pub static FONT_DISPLAY_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 /// 软件 UI 主题的强调色，打包为 0xRRGGBB。由配置在加载时写入。
 pub static UI_ACCENT: AtomicU32 = AtomicU32::new(0x2196f3);
 /// 软件 UI 主题的表面色（按钮、弹窗底色），打包为 0xRRGGBB。
 pub static UI_SURFACE: AtomicU32 = AtomicU32::new(0x2a323c);
 /// 主循环写入的当前帧率（`f32::to_bits` 的位模式），供界面显示。
 pub static CURRENT_FPS: AtomicU32 = AtomicU32::new(0);
-/// 是否在左下角显示帧率数字（由配置同步）。
+/// 是否显示帧率数字（由配置同步）。
 pub static SHOW_FPS: AtomicBool = AtomicBool::new(false);
+/// 字形上传使用轮换图集版本（由配置同步，默认开启）。
+pub static FONT_ATLAS_POOL: AtomicBool = AtomicBool::new(true);
+pub static FPS_POSITION: AtomicU32 = AtomicU32::new(0);
+/// Android / iOS display's highest supported refresh rate, stored as `f32::to_bits`.
+pub static MAX_DEVICE_REFRESH_RATE: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Default, Clone, Copy)]
 pub struct Gravity(u8);
@@ -191,6 +212,10 @@ impl RectButton {
 
     pub fn contains(&self, pos: Vec2) -> bool {
         if let Some([a, b, c, d]) = self.pts {
+            // Degenerate rectangles are disabled hit targets, not the entire screen.
+            if (b - a).perp_dot(d - a).abs() <= f32::EPSILON {
+                return false;
+            }
             let abp = (b - a).perp_dot(pos - a);
             let bcp = (c - b).perp_dot(pos - b);
             let cdp = (d - c).perp_dot(pos - c);
@@ -316,6 +341,9 @@ impl DRectButton {
 
     pub fn build(&mut self, ui: &mut Ui, t: f32, r: Rect, f: impl FnOnce(&mut Ui, Path)) {
         self.inner.set(ui, r);
+        if !ui.rect_visible(r.feather(0.015)) {
+            return;
+        }
         // let r = r.feather((1. - self.progress(t)) * self.delta);
         let ct = r.center();
         let ct = Vector::new(ct.x, ct.y);
@@ -513,6 +541,7 @@ impl DRectButton {
 pub struct Slider {
     range: Range<f32>,
     step: f32,
+    button_step: f32,
 
     btn_dec: DRectButton,
     btn_inc: DRectButton,
@@ -530,6 +559,7 @@ impl Slider {
         Self {
             range,
             step,
+            button_step: step,
 
             btn_dec: DRectButton::new().with_delta(-0.002),
             btn_inc: DRectButton::new().with_delta(-0.002),
@@ -542,11 +572,11 @@ impl Slider {
 
     pub fn touch(&mut self, touch: &Touch, t: f32, dst: &mut f32) -> Option<bool> {
         if self.btn_dec.touch(touch, t) {
-            *dst = (*dst - self.step).max(self.range.start);
+            *dst = (*dst - self.button_step).max(self.range.start);
             return Some(true);
         }
         if self.btn_inc.touch(touch, t) {
-            *dst = (*dst + self.step).min(self.range.end);
+            *dst = (*dst + self.button_step).min(self.range.end);
             return Some(true);
         }
         if let Some((id, start_pos, unlocked)) = &mut self.touch {
@@ -578,6 +608,11 @@ impl Slider {
             }
         }
         None
+    }
+
+    pub fn with_button_step(mut self, step: f32) -> Self {
+        self.button_step = step;
+        self
     }
 
     pub fn render(&mut self, ui: &mut Ui, mut r: Rect, t: f32, p: f32, text: String) {
@@ -691,6 +726,7 @@ pub struct Ui<'a> {
     pub transform: Matrix,
     pub gl_transform: Mat4,
     scissor: Option<(i32, i32, i32, i32)>,
+    cull_enabled: bool,
     touches: Option<Vec<Touch>>,
 
     vertex_buffers: VertexBuffers<Vertex, u16>,
@@ -702,6 +738,54 @@ pub struct Ui<'a> {
     pub alpha: f32,
 }
 
+// Scissor coordinates are relative to the active framebuffer, whose height
+// can differ from the window (chart postprocess targets and scene previews).
+fn render_surface_height() -> f32 {
+    let gl = unsafe { get_internal_gl() };
+    gl.quad_gl
+        .get_active_render_pass()
+        .map(|pass| pass.texture(gl.quad_context).height as f32)
+        .unwrap_or_else(screen_height)
+}
+
+struct UiScratch {
+    vertex_buffers: VertexBuffers<Vertex, u16>,
+    fill_tess: FillTessellator,
+    stroke_tess: StrokeTessellator,
+}
+
+impl Default for UiScratch {
+    fn default() -> Self {
+        Self {
+            vertex_buffers: VertexBuffers::new(),
+            fill_tess: FillTessellator::new(),
+            stroke_tess: StrokeTessellator::new(),
+        }
+    }
+}
+
+thread_local! {
+    // Nested scene previews can have more than one live Ui. Recycle only
+    // after its scope ends, so no tessellator or geometry is shared in use.
+    static UI_SCRATCH: RefCell<Vec<UiScratch>> = RefCell::default();
+}
+
+impl Drop for Ui<'_> {
+    fn drop(&mut self) {
+        let scratch = UiScratch {
+            vertex_buffers: std::mem::replace(&mut self.vertex_buffers, VertexBuffers::new()),
+            fill_tess: std::mem::replace(&mut self.fill_tess, FillTessellator::new()),
+            stroke_tess: std::mem::replace(&mut self.stroke_tess, StrokeTessellator::new()),
+        };
+        let _ = UI_SCRATCH.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(scratch);
+            }
+        });
+    }
+}
+
 impl<'a> Ui<'a> {
     pub fn new(text_painter: &'a mut TextPainter, viewport: Option<(i32, i32, i32, i32)>) -> Self {
         unsafe { get_internal_gl() }.quad_context.begin_default_pass(PassAction::Clear {
@@ -710,6 +794,9 @@ impl<'a> Ui<'a> {
             color: None,
         });
         let viewport = viewport.unwrap_or_else(|| (0, 0, screen_width() as i32, screen_height() as i32));
+        let mut scratch = UI_SCRATCH.with(|pool| pool.borrow_mut().pop()).unwrap_or_default();
+        scratch.vertex_buffers.vertices.clear();
+        scratch.vertex_buffers.indices.clear();
         Self {
             top: viewport.3 as f32 / viewport.2 as f32,
             viewport,
@@ -719,12 +806,13 @@ impl<'a> Ui<'a> {
             transform: Matrix::identity(),
             gl_transform: Mat4::IDENTITY,
             scissor: None,
+            cull_enabled: true,
             touches: None,
 
-            vertex_buffers: VertexBuffers::new(),
-            fill_tess: FillTessellator::new(),
+            vertex_buffers: scratch.vertex_buffers,
+            fill_tess: scratch.fill_tess,
             fill_options: FillOptions::default(),
-            stroke_tess: StrokeTessellator::new(),
+            stroke_tess: scratch.stroke_tess,
             stroke_options: StrokeOptions::default(),
 
             alpha: 1.,
@@ -755,14 +843,21 @@ impl<'a> Ui<'a> {
     }
 
     pub fn fill_rect(&mut self, rect: Rect, shading: impl IntoShading) {
-        let mut b = self.builder(shading);
-        b.add(rect.x, rect.y);
-        b.add(rect.x + rect.w, rect.y);
-        b.add(rect.x, rect.y + rect.h);
-        b.add(rect.x + rect.w, rect.y + rect.h);
-        b.triangle(0, 1, 2);
-        b.triangle(1, 2, 3);
-        b.commit();
+        if !self.rect_visible(rect) {
+            return;
+        }
+        let shading = shading.into_shading();
+        let vertices = [
+            Point::new(rect.x, rect.y),
+            Point::new(rect.right(), rect.y),
+            Point::new(rect.x, rect.bottom()),
+            Point::new(rect.right(), rect.bottom()),
+        ]
+        .map(|p| shading.new_vertex(&self.transform, &p, self.alpha));
+        let gl = unsafe { get_internal_gl() }.quad_gl;
+        gl.texture(shading.texture());
+        gl.draw_mode(DrawMode::Triangles);
+        gl.geometry(&vertices, &[0, 1, 2, 1, 2, 3]);
     }
 
     fn set_tolerance(&mut self) {
@@ -788,6 +883,9 @@ impl<'a> Ui<'a> {
     }
 
     pub fn fill_circle(&mut self, x: f32, y: f32, radius: f32, shading: impl IntoShading) {
+        if !self.rect_visible(Rect::new(x - radius, y - radius, radius * 2., radius * 2.)) {
+            return;
+        }
         self.draw_lyon(shading.into_shading(), |this, shaded| {
             this.fill_tess
                 .tessellate_circle(lm::point(x, y), radius, &this.fill_options, &mut BuffersBuilder::new(&mut this.vertex_buffers, shaded))
@@ -817,7 +915,9 @@ impl<'a> Ui<'a> {
         let gl = unsafe { get_internal_gl() }.quad_gl;
         gl.texture(texture);
         gl.draw_mode(DrawMode::Triangles);
-        gl.geometry(&std::mem::take(&mut self.vertex_buffers.vertices), &std::mem::take(&mut self.vertex_buffers.indices));
+        gl.geometry(&self.vertex_buffers.vertices, &self.vertex_buffers.indices);
+        self.vertex_buffers.vertices.clear();
+        self.vertex_buffers.indices.clear();
     }
 
     pub fn screen_rect(&self) -> Rect {
@@ -834,6 +934,34 @@ impl<'a> Ui<'a> {
         let pt = self.to_global((rect.x, rect.y));
         let vec = self.vec_to_global((rect.w, rect.h));
         Rect::new(pt.0, pt.1, vec.0, vec.1)
+    }
+
+    /// Reject fully clipped UI geometry before glyph uploads/tessellation.
+    /// Transform all four corners to keep rotations and mirrored HUD safe.
+    pub(crate) fn rect_visible(&self, rect: Rect) -> bool {
+        // Perspective home-card scopes have an additional GPU model matrix.
+        // Their screen footprint is not represented by the 2D UI transform.
+        if !self.cull_enabled {
+            return true;
+        }
+        let vp = get_viewport();
+        let surface_height = render_surface_height();
+        let mut min = vec2(f32::INFINITY, f32::INFINITY);
+        let mut max = vec2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (x, y) in [
+            (rect.x, rect.y),
+            (rect.right(), rect.y),
+            (rect.x, rect.bottom()),
+            (rect.right(), rect.bottom()),
+        ] {
+            let p = self.to_global((x, y));
+            let p =
+                vec2(vp.0 as f32 + (p.0 + 1.) * vp.2 as f32 * 0.5, surface_height - (vp.1 + vp.3) as f32 + (p.1 * vp.2 as f32 + vp.3 as f32) * 0.5);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let (x, y, w, h) = self.scissor.unwrap_or((vp.0, surface_height as i32 - vp.1 - vp.3, vp.2, vp.3));
+        max.x >= x as f32 - 2. && max.y >= y as f32 - 2. && min.x <= (x + w) as f32 + 2. && min.y <= (y + h) as f32 + 2.
     }
 
     pub fn vec_to_global(&self, vec: (f32, f32)) -> (f32, f32) {
@@ -897,11 +1025,13 @@ impl<'a> Ui<'a> {
     #[inline]
     pub fn with_gl<R>(&mut self, transform: Mat4, f: impl FnOnce(&mut Self) -> R) -> R {
         let old = self.gl_transform;
+        let old_cull = std::mem::replace(&mut self.cull_enabled, false);
         // self.gl_transform = old * transform;
         let gl = unsafe { get_internal_gl() }.quad_gl;
         gl.push_model_matrix(transform);
         let res = f(self);
         self.gl_transform = old;
+        self.cull_enabled = old_cull;
         unsafe { get_internal_gl() }.flush();
         gl.pop_model_matrix();
         res
@@ -916,13 +1046,14 @@ impl<'a> Ui<'a> {
     }
 
     pub fn scissor<R>(&mut self, rect: Rect, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let surface_height = render_surface_height();
         let igl = unsafe { get_internal_gl() };
         let gl = igl.quad_gl;
         let rect = self.rect_to_global(rect);
         let vp = get_viewport();
         let pt = (
             vp.0 as f32 + (rect.x + 1.) / 2. * vp.2 as f32,
-            (screen_height() - (vp.1 + vp.3) as f32) + (rect.y * vp.2 as f32 / vp.3 as f32 + 1.) / 2. * vp.3 as f32,
+            (surface_height - (vp.1 + vp.3) as f32) + (rect.y * vp.2 as f32 / vp.3 as f32 + 1.) / 2. * vp.3 as f32,
         );
 
         let old = self.scissor;
@@ -937,7 +1068,8 @@ impl<'a> Ui<'a> {
                 r = r.min(l0 + w0);
                 b = b.min(t0 + h0);
             }
-            Some((l, t, r - l, b - t))
+            // Disjoint nested clips are empty, not negative GL dimensions.
+            Some((l, t, (r - l).max(0), (b - t).max(0)))
         };
 
         gl.scissor(self.scissor);
@@ -1457,4 +1589,26 @@ pub fn list_switch() {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod disabled_hit_target_tests {
+    use super::*;
+    #[test]
+    fn empty_hit_target_never_intercepts_and_live_target_keeps_edges() {
+        let empty = RectButton {
+            pts: Some([vec2(10., 10.); 4]),
+            id: None,
+        };
+        for p in [vec2(0., 0.), vec2(10., 10.), vec2(-1., 0.5)] {
+            assert!(!empty.contains(p));
+        }
+        let live = RectButton {
+            pts: Some([vec2(0., 0.), vec2(1., 0.), vec2(1., 1.), vec2(0., 1.)]),
+            id: None,
+        };
+        assert!(live.contains(vec2(0.5, 0.5)));
+        assert!(live.contains(vec2(1., 1.)));
+        assert!(!live.contains(vec2(2., 1.)));
+    }
 }

@@ -28,6 +28,8 @@ item-limit-good = Fenêtre Good
 item-limit-bad = Fenêtre Bad
 item-hp-mode = Barre de vie
 item-hp-mode-sub = La partie se termine quand la barre atteint 0
+item-hp-disable-healing = Désactiver la récupération de vie
+item-hp-disable-healing-sub = Toucher des notes ne rend pas de vie en mode Barre de vie
 item-hp-amount = Multiplicateur de dégâts
 item-hp-width = Longueur de la barre
 item-auto-retry = Reprises automatiques
@@ -82,11 +84,20 @@ item-note-size = Taille des notes
 item-chart-debug = Mode de débogage des partitions
 item-chart-debug-sub = Afficher le numéro et l'orientation des lignes de jugement
 item-show-fps = Afficher les FPS
-item-show-fps-sub = Afficher la fréquence d'images en bas à gauche
+item-show-fps-sub = Show the current framerate at your chosen position
 item-touch-debug = Mode de débogage tactile
 item-touch-debug-sub = Afficher les points de contact
+item-export-logs = Exporter les journaux
+item-export-logs-sub = Exporter les journaux des sept derniers jours dans une archive ZIP pour signaler un problème
+item-export-logs-button = Exporter
+log-exporting = Exportation des journaux…
+log-export-failed = Échec de l'exportation des journaux
 
 load-cali-failed = Échec du chargement de l'audio
+
+item-refresh-rate = Fréquence de rafraîchissement
+item-refresh-rate-sub = Choisir la fréquence d’affichage souhaitée
+item-refresh-rate-max = Max. : { $rate } Hz
 
 about-content =
   Phira Pro v{ $version }
@@ -134,22 +145,21 @@ about-content =
 
   Et beaucoup d'autres réviseurs de charts bénévoles. Pour une liste complète, veuillez consulter https://phira.moe/staff
 item-drag-protect = Protection des Drag
-item-drag-protect-sub = Un appui n'est plus mangé par une note Drag qui se chevauche
+item-drag-protect-sub = Si Tap / Hold est encore en avance, un Drag plus proche d'au moins 10ms du temps actuel intercepte un appui, une seule fois par Drag
 item-flick-protect = Protection des Flick
-item-flick-protect-sub = Un appui n'est plus mangé par une note Flick qui se chevauche
+item-flick-protect-sub = Si Tap / Hold est encore en avance, un Flick plus proche d'au moins 10ms peut intercepter plusieurs appuis ; un appui ne valide pas le Flick
 item-combo-text = Texte de combo
 item-combo-text-sub = Texte affiché sous le compteur de combo (16 caractères max)
 combo-text-default = Par défaut
-item-late-leniency = Tolérance tardive
-item-late-leniency-sub = Retire autant aux frappes tardives ; 0 = symétrique avec tôt
+item-late-leniency = Compensation de la latence d’entrée
+item-late-leniency-sub = Soustrait le délai de chaque entrée avant le jugement
 item-judge-chart = Distribution des jugements
 item-judge-chart-sub = Dessine une distribution temporelle sur l'écran de résultat (tôt → tard)
-item-hp-scale = Multiplicateur de vie
+item-hp-capacity = Points de vie max.
+item-hp-failure-effect = Effet à vie nulle
+hp-failure-red-flash = Effet Phigros
+hp-failure-slowdown = Effet Phira Pro
 item-hp-color = Couleur de la barre de vie
-item-upload = Envoyer les scores
-item-upload-sub = Cette version n'inclut pas le canal d'envoi : le réglage est sans effet et les scores restent locaux
-item-upload-consent = Accord d'envoi
-item-upload-consent-open = Voir
 item-history = Historique des scores
 item-history-sub = Chaque partie enregistrée en local : liste / tendance / comparaison PB / répartition des jugements / import-export
 item-history-open = Ouvrir
@@ -166,10 +176,6 @@ font-reset-btn = Réinitialiser
 font-imported = Police importée ; redémarrez pour l'appliquer
 font-import-failed = Échec de l'import de la police
 font-reset-done = Police intégrée restaurée ; redémarrez pour l'appliquer
-upload-consent-title = Envoi des scores : consentement et clause de non-responsabilité
-upload-consent-accept = J'ai lu et j'accepte
-upload-consent-deny = Refuser
-upload-consent-text = Les scores de cette version ne sont envoyés à aucun serveur et restent sur cet appareil. Si cette option est activée, l'envoi contient uniquement le résultat de cette partie (ID du chart, score / précision / jugements, horodatage de la version du chart, identifiants du compte) - aucune information sur l'appareil ni autre fichier ; et seules les parties sans jugement ni gameplay modifiés sont comptabilisées - activer l'autoplay, le jugement plein écran, le jugement strict, un ajustement des fenêtres de jugement, la tolérance aux frappes tardives, la protection jaune / rouge, le jugement de fin de Hold, un multiplicateur de PV, une réduction de vitesse ou le mode clavier entraîne un refus. Les duels en ligne forcent ces options aux valeurs par défaut officielles par souci d'équité. Cette version est non officielle et sans lien avec TeamFlos / Phira ; en cas d'écart avec le client officiel, l'utilisateur en assume les conséquences.
 item-blacklist = Liste noire
 item-blacklist-sub = Masquer ces ID Phira dans tous les classements et listes d'utilisateurs locaux
 item-blacklist-open = Gérer
@@ -195,7 +201,7 @@ transfer-done = Importation terminée ({ $charts } partitions, { $respacks } ski
 transfer-unsupported = Non pris en charge sur cette plateforme
 transfer-failed = Échec de l'opération
 backup-label = Sauvegarde et restauration
-backup-desc = La sauvegarde compresse tout le dossier de données en zip. La restauration écrase les fichiers de même nom (redémarrage requis).
+backup-desc = Sauvegardez les données en ZIP. Avant la restauration, choisissez le contenu et le traitement des fichiers de même nom. Redémarrez après avoir restauré les paramètres.
 backup-create = Sauvegarder dans un fichier
 backup-restore = Restaurer depuis une sauvegarde
 backup-created = Sauvegarde terminée : { $count } fichiers
@@ -212,7 +218,7 @@ item-status-url-sub = URL ouverte par le bouton « État du serveur ». Laisser 
 item-web-url = Adresse web
 
 item-touch-color = Couleur des points tactiles
-item-touch-color-sub = Appuyez pour faire défiler les couleurs des points de débogage
+item-touch-color-sub = Open the palette to choose any touch color
 item-touch-alpha = Opacité des points tactiles
 item-touch-size = Taille des points tactiles
 item-reset-settings = Réinitialiser tous les réglages
@@ -227,7 +233,7 @@ reset-settings-confirm = Confirmer
 item-flow-speed = Vitesse de défilement des notes
 item-flow-speed-sub = Ne modifie que la vitesse de défilement des notes ; la musique et sa hauteur restent inchangées. Les scores ne sont pas envoyables.
 item-fade-strength = Intensité d'apparition/disparition
-item-fade-strength-sub = Hauteur à laquelle les notes apparaissent/disparaissent. 0 = comportement officiel.
+item-fade-strength-sub = Opaque cover height: 10% to 90% of the playfield. Customize its color or cropped image under Experience.
 aspect-official = Officiel
 item-custom-aspect = Rapport d''écran personnalisé
 item-custom-aspect-sub = Remplace le rapport enregistré dans la partition
@@ -240,8 +246,10 @@ item-offset-indicator-sub = Affiche en jeu la barre d''écart (tôt/tard)
 item-app-icon = Icône de l'application
 item-app-icon-sub = Changer l'icône de l'application. *Prend effet après redémarrage*
 item-app-icon-reset = Réinitialiser l'icône
-item-app-bg = Arrière-plan
-item-app-bg-sub = Changer l'arrière-plan de l'écran principal
+item-app-bg = Image ou vidéo d'arrière-plan
+item-app-bg-sub = Change l'arrière-plan du menu principal. Les vidéos tournent en boucle sans son.
+item-app-bg-crossfade = Fondu enchaîné de la vidéo de fond
+item-app-bg-crossfade-sub = Adoucit la transition entre la fin de la vidéo et le début de la boucle suivante
 item-app-bg-reset = Réinitialiser l'arrière-plan
 item-appearance-import-sub = L'illustration en bas à gauche de l'écran principal (PNG transparent conseillé)
 item-appearance-reset = Réinitialiser l'illustration
@@ -249,6 +257,11 @@ item-app-icon-imported = Icône importée - redémarrez pour appliquer
 item-app-icon-reset-done = Icône par défaut restaurée - redémarrez pour appliquer
 item-app-bg-imported = Arrière-plan importé
 item-app-bg-reset-done = Arrière-plan par défaut restauré
+item-app-bgm = Musique de fond
+item-app-bgm-sub = Changer la musique de fond de l'écran principal
+item-app-bgm-reset = Réinitialiser la musique de fond
+item-app-bgm-imported = Musique de fond importée
+item-app-bgm-reset-done = Musique de fond par défaut restaurée
 item-appearance-reset-done = Illustration par défaut restaurée
 
 migrate-label = Importer mes partitions jouées
@@ -271,12 +284,69 @@ migrate-need-login = Connecte-toi d'abord au serveur officiel
 migrate-enumerating = Récupération de la liste des partitions ({ $pages } pages)...
 migrate-checking = Vérification de tes scores { $done }/{ $total }...
 
-item-pro-api-url = URL du serveur Pro
-item-pro-api-url-sub = Phira Pro : les scores sont aussi envoyés ici et les classements fusionnent les entrées officielles et Pro ; laisser vide désactive toutes les fonctions Pro
-item-pro-api-url-off = Désactivé (officiel uniquement)
-
 chart-import-label = Importer des partitions en lot
 chart-import-desc = Importe un zip produit par l'export en lot du client officiel (un seul pack marche aussi) ; les partitions importées apparaissent aussitôt dans la bibliothèque locale
 chart-import-btn = Choisir un fichier et importer
 item-block-simple = Zones de blocage simplifiées
 item-block-simple-sub = Zones translucides uniquement, sans bruit, effets tactiles ni filtre audio. Jugement inchangé.
+
+experience = Experience
+font-display-size = Font display size
+font-smallest = Smallest · 80%
+font-smaller = Smaller · 90%
+font-medium = Medium · 100%
+font-larger = Larger · 110%
+font-largest = Largest · 120%
+theoretical-score = Theoretical score
+theoretical-score-sub = Gameplay and results: +1 per Perfect+. Stored and uploaded scores stay unchanged.
+uniform-loudness = Match music loudness
+uniform-loudness-sub = Match menu, preview and gameplay levels with peak headroom. SFX remain independent.
+uniform-level = Unified music volume
+fixed-background = Fixed background dimming
+background-dim = Background dimming · 0.00–1.00
+background-invalid = Enter a finite number between 0.00 and 1.00.
+upper-cover-color = Upper cover color
+lower-cover-color = Lower cover color
+upper-cover-image = Upper cover image
+lower-cover-image = Lower cover image
+cover-import = Import image
+cover-reset = Restore black cover
+cover-editor = Cover editor
+cover-crop-help = Drag to position · Zoom to crop · Dashed: minimum · Solid: maximum
+cover-cancel = Cancel
+cover-apply = Apply
+
+item-shader-pre-render = Shader pre-rendering
+item-shader-pre-render-sub = Warms shaders and caches static block masks while loading. Slower loading; frame-rate gains vary with the chart.
+
+item-fps-position = FPS position
+fps-top-center = Top center
+fps-bottom-center = Bottom center
+fps-top-left = Top left
+fps-top-right = Top right
+fps-bottom-left = Bottom left
+fps-bottom-right = Bottom right
+
+plugins-settings = Plugins
+plugins-settings-sub = Import, enable and configure plugins
+preset-colors = Judgement colors
+preset-colors-sub = Choose any color with the palette; reset follows resource-pack colors
+preset-color-default = Resource pack
+
+item-desktop-fps = Frame rate limit
+item-desktop-fps-sub = Applies immediately; follows display refresh rate by default
+item-desktop-fps-auto = Follow display
+
+color-original = Original
+color-current = Current
+color-reset = Reset
+color-reset-all = Reset all
+color-invalid = Enter six hexadecimal digits, e.g. #12AB34
+color-rgb-invalid = Enter an integer from 0 to 255
+color-current-default = Current (default)
+
+practice-debug-display = Diagnostic display
+practice-debug-performance = Frame rate
+practice-debug-input = Touch visualization
+
+item-fps-unlimited = Sans limite

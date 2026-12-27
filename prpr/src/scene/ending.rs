@@ -1,9 +1,14 @@
 prpr_l10n::tl_file!("ending");
 
-use super::{draw_background, game::SimpleRecord, loading::UploadFn, NextScene, Scene};
+use super::{
+    draw_background,
+    game::{SimpleRecord, UploadScore},
+    loading::UploadFn,
+    NextScene, Scene,
+};
 use crate::{
-    config::{Config, JudgeWindows, Mods},
-    core::{BOLD_FONT, PGR_FONT},
+    config::{Config, JudgeWindows},
+    core::{ModIcons, BOLD_FONT, PGR_FONT},
     ext::{create_audio_manger, rect_shadow, semi_black, semi_white, RectExt, SafeTexture, ScaleType},
     info::ChartInfo,
     judge::{icon_index, PlayResult, HIST_BUCKETS, HIST_MAX_MS},
@@ -18,16 +23,47 @@ use sasa::{AudioClip, AudioManager, Music, MusicParams};
 use serde::Deserialize;
 use std::{cell::RefCell, ops::DerefMut};
 
+mod mod_badges;
 /// 「已应用推荐偏移」提示：停留 5 秒后淡出。
+mod status;
+mod status_badge;
+#[cfg(all(test, not(any(target_os = "android", target_env = "ohos"))))]
+mod lifecycle_tests;
+use status::PlayStatus;
+
 const TOAST_HOLD: f32 = 5.0;
 const TOAST_FADE: f32 = 0.8;
 
+pub(super) struct RetryOffset(pub f32);
+
+fn recommended_offset(config: &Config, samples: &[f64]) -> Option<f32> {
+    if config.autoplay() || !config.speed.is_finite() || config.speed <= 0. || !config.offset.is_finite() {
+        return None;
+    }
+    let mut samples: Vec<_> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if samples.len() < 8 {
+        return None;
+    }
+    let middle = samples.len() / 2;
+    let even = samples.len() % 2 == 0;
+    let (lower, upper_middle, _) = samples.select_nth_unstable_by(middle, f64::total_cmp);
+    let median = if even {
+        (lower.iter().copied().max_by(f64::total_cmp).unwrap() + *upper_middle) / 2.
+    } else {
+        *upper_middle
+    };
+    // Samples are real seconds; the global offset is subtracted in chart seconds.
+    let delta = median * config.speed as f64;
+    let offset = (config.offset as f64 + delta).clamp(-0.5, 0.5) as f32;
+    ((offset - config.offset).abs() * 1000. >= 0.5).then_some(offset)
+}
+
 #[derive(Deserialize)]
 pub struct RecordUpdateState {
+    /// 本局是否刷新了该谱面的最佳成绩。
     pub best: bool,
-    pub improvement: u32,
-    pub gain_exp: f32,
-    pub new_rks: Option<f32>,
+    /// 相比旧最佳的分数提升；首次上传等于本局分数。
+    pub improvement: i32,
 }
 
 pub struct EndingScene {
@@ -37,13 +73,16 @@ pub struct EndingScene {
     icons: [SafeTexture; 8],
     icon_retry: SafeTexture,
     icon_proceed: SafeTexture,
-    mod_icons: [SafeTexture; 7],
+    mod_icons: ModIcons,
     target: Option<RenderTarget>,
-    audio: AudioManager,
-    bgm: Music,
+    audio_config: Config,
+    bgm: AudioClip,
+    bgm_pending: bool,
+    playback: Option<(AudioManager, Music)>,
 
     info: ChartInfo,
     result: PlayResult,
+    display_score: u32,
     player_name: String,
     player_rks: Option<f32>,
     autoplay: bool,
@@ -51,16 +90,14 @@ pub struct EndingScene {
     judge_chart: bool,
     /// 本局实际生效的判定窗口（秒），用来给分布图按档位上色。
     judge_windows: JudgeWindows,
-    use_keyboard: bool,
-    speed: f32,
-    mods: Mods,
+    status: PlayStatus,
+    btn_status: RectButton,
     next: u8, // 0 -> none, 1 -> pop, 2 -> exit
     update_state: Option<RecordUpdateState>,
-    rated: bool,
 
     upload_fn: Option<UploadFn>,
     upload_task: Option<(Task<Result<RecordUpdateState>>, MessageHandle)>,
-    record_data: Option<Vec<u8>>,
+    record_data: Option<UploadScore>,
     best_record: Option<SimpleRecord>,
 
     btn_retry: DRectButton,
@@ -74,8 +111,8 @@ pub struct EndingScene {
 
     avg_fps: Option<f32>,
 
-    /// Phira Pro：本局是否已经点过「应用推荐偏移」，避免重复叠加。
-    offset_applied: bool,
+    recommended_offset: Option<f32>,
+    applied_offset: Option<f32>,
     /// 点下「应用推荐偏移」的时刻（场景时间），用于提示字样在 5 秒后淡出。
     applied_t: f32,
 }
@@ -89,7 +126,7 @@ impl EndingScene {
         icons: [SafeTexture; 8],
         icon_retry: SafeTexture,
         icon_proceed: SafeTexture,
-        mod_icons: [SafeTexture; 7],
+        mod_icons: ModIcons,
         info: ChartInfo,
         result: PlayResult,
         config: &Config,
@@ -97,19 +134,10 @@ impl EndingScene {
         upload_fn: Option<UploadFn>,
         player_rks: Option<f32>,
         historic_best: u32,
-        record_data: Option<Vec<u8>>,
+        record_data: Option<UploadScore>,
         best_record: Option<SimpleRecord>,
         avg_fps: Option<f32>,
     ) -> Result<Self> {
-        let mut audio = create_audio_manger(config)?;
-        let bgm = audio.create_music(
-            bgm,
-            MusicParams {
-                amplifier: config.volume_music,
-                loop_mix_time: 0.,
-                ..Default::default()
-            },
-        )?;
         let upload_task = upload_fn
             .as_ref()
             .and_then(|f| record_data.clone().map(|data| (f(data), show_message(tl!("uploading")).handle())));
@@ -122,35 +150,32 @@ impl EndingScene {
             icon_proceed,
             mod_icons,
             target: None,
-            audio,
+            audio_config: config.clone(),
             bgm,
-            update_state: if upload_task.is_some() {
+            bgm_pending: true,
+            playback: None,
+            update_state: if upload_task.is_some() || result.grading.detailed {
                 None
             } else {
-                let (best, improvement) = if result.score > historic_best {
-                    (true, result.score - historic_best)
+                let (best, improvement) = if (result.score as i32) > (historic_best as i32) {
+                    (true, result.score as i32 - historic_best as i32)
                 } else {
                     (false, 0)
                 };
-                Some(RecordUpdateState {
-                    best,
-                    improvement,
-                    gain_exp: 0.,
-                    new_rks: None,
-                })
+                Some(RecordUpdateState { best, improvement })
             },
-            rated: upload_task.is_some(),
+            status: PlayStatus::new(config, upload_task.is_some(), upload_fn.is_some() && info.id.is_some()),
+            btn_status: RectButton::new(),
 
             info,
+            display_score: result.displayed_score(config.theoretical_score),
+            recommended_offset: recommended_offset(config, &result.offsets),
             result,
             player_name: config.player_name.clone(),
             player_rks,
             autoplay: config.autoplay(),
             judge_chart: config.ending_judge_chart,
             judge_windows: config.judge_windows(),
-            use_keyboard: config.use_keyboard,
-            speed: config.speed,
-            mods: config.mods,
             next: 0,
 
             upload_fn,
@@ -169,14 +194,9 @@ impl EndingScene {
 
             avg_fps,
 
-            offset_applied: false,
+            applied_offset: None,
             applied_t: 0.,
         })
-    }
-
-    /// 是否适合给出「应用推荐偏移」：自动游玩没有真实击打，样本太少或偏差过小时推荐值也没意义。
-    fn can_apply(&self) -> bool {
-        !self.autoplay && self.result.offsets.len() >= 8 && (self.result.mean * 1000.).round().abs() >= 1.
     }
 }
 
@@ -193,13 +213,15 @@ impl Scene for EndingScene {
     }
 
     fn pause(&mut self, tm: &mut TimeManager) -> Result<()> {
-        self.bgm.pause()?;
+        // The callback may already be suspended. Dropping the stream avoids
+        // sending a command to its bounded queue while the app is backgrounded.
+        self.playback = None;
         tm.pause();
         Ok(())
     }
 
     fn resume(&mut self, tm: &mut TimeManager) -> Result<()> {
-        self.bgm.play()?;
+        self.bgm_pending = true;
         tm.resume();
         Ok(())
     }
@@ -224,11 +246,17 @@ impl Scene for EndingScene {
             }
             return Ok(true);
         }
-        if self.btn_apply.touch(touch, t) && self.can_apply() && !self.offset_applied {
+        if let Some(offset) = self.recommended_offset.filter(|_| self.btn_apply.touch(touch, t)) {
             button_hit();
-            crate::config::request_offset_delta(self.result.mean);
-            self.offset_applied = true;
+            crate::config::request_global_offset(offset);
+            self.recommended_offset = None;
+            self.applied_offset = Some(offset);
             self.applied_t = t;
+            return Ok(true);
+        }
+        if self.btn_status.touch(touch) {
+            button_hit();
+            Dialog::plain(tl!("play-settings"), self.status.details.clone()).show();
             return Ok(true);
         }
         if self.btn_detail.touch(touch) {
@@ -240,9 +268,21 @@ impl Scene for EndingScene {
     }
 
     fn update(&mut self, tm: &mut TimeManager) -> Result<()> {
-        self.audio.recover_if_needed()?;
-        if tm.now() >= 0. && self.target.is_none() && self.bgm.paused() {
-            self.bgm.play()?;
+        if self.bgm_pending && tm.now() >= 0. && self.target.is_none() {
+            self.bgm_pending = false;
+            let mut audio = create_audio_manger(&self.audio_config)?;
+            let mut music = audio.create_music(
+                self.bgm.clone(),
+                MusicParams {
+                    amplifier: self.audio_config.music_amplifier(&self.bgm, self.audio_config.volume_music),
+                    loop_mix_time: 0.,
+                    ..Default::default()
+                },
+            )?;
+            music.play()?;
+            self.playback = Some((audio, music));
+        } else if let Some((audio, _)) = &mut self.playback {
+            audio.recover_if_needed()?;
         }
         if RE_UPLOAD.with(|it| std::mem::replace(it.borrow_mut().deref_mut(), false)) && self.upload_task.is_none() {
             self.upload_task = self
@@ -339,7 +379,7 @@ impl Scene for EndingScene {
             let mut x = lf;
             let p = ran(t, 0.9, 2.6);
             let mut digits = Vec::with_capacity(7);
-            let mut s = res.score;
+            let mut s = self.display_score;
             for _ in 0..7 {
                 digits.push(s % 10);
                 s /= 10;
@@ -427,37 +467,39 @@ impl Scene for EndingScene {
             let mut x = -0.26 + (1.2 - y) / 1.9 * 0.4;
             let lf = x;
             let s = 0.64;
-            for (id, title) in [(4usize, "PERFECT+"), (0, "PERFECT"), (1, "GOOD"), (2, "BAD"), (3, "MISS")] {
-                ui.text(title)
-                    .pos(x, y)
-                    .anchor(1., 0.)
-                    .color(semi_white(0.6))
-                    .size(s)
-                    .draw_using(&BOLD_FONT);
-                let r = if self.detail_mode && id != 3 {
-                    let r = ui
-                        .text(format!("-{}", res.early_kind[id]))
-                        .pos(x + 0.03, y)
+            if !res.grading.detailed {
+                for (id, title) in crate::judge::visible_grades(res.grading) {
+                    ui.text(title)
+                        .pos(x, y)
+                        .anchor(1., 0.)
+                        .color(res.grading.color(id, semi_white(0.6)))
                         .size(s)
-                        .color(Color::from_hex_rgb(0x81d4fa))
                         .draw_using(&BOLD_FONT);
-                    ui.text(format!("+{}", res.late_kind[id]))
-                        .pos(r.right() + 0.01, y)
-                        .size(s)
-                        .color(Color::from_hex_rgb(0xffab91))
-                        .draw_using(&BOLD_FONT)
-                } else {
-                    ui.text(res.counts[id].to_string()).pos(x + 0.06, y).size(s).draw_using(&BOLD_FONT)
-                };
-                let dy = r.h + 0.03;
-                y += dy;
-                x -= dy / 1.9 * 0.4;
+                    let r = if self.detail_mode && id != 3 {
+                        let r = ui
+                            .text(format!("-{}", res.early_kind[id]))
+                            .pos(x + 0.03, y)
+                            .size(s)
+                            .color(Color::from_hex_rgb(0x81d4fa))
+                            .draw_using(&BOLD_FONT);
+                        ui.text(format!("+{}", res.late_kind[id]))
+                            .pos(r.right() + 0.01, y)
+                            .size(s)
+                            .color(Color::from_hex_rgb(0xffab91))
+                            .draw_using(&BOLD_FONT)
+                    } else {
+                        ui.text(res.counts[id].to_string()).pos(x + 0.06, y).size(s).draw_using(&BOLD_FONT)
+                    };
+                    let dy = r.h + 0.03;
+                    y += dy;
+                    x -= dy / 1.9 * 0.4;
+                }
             }
 
             let p = ran(t, 0.8, 1.8);
             let p = 1. - (1. - p).powi(3);
-            let mut y = tp;
-            let mut x = lf + 0.42;
+            let y = tp;
+            let x = lf + 0.42;
             let r = ui
                 .text(tl!("max-combo"))
                 .pos(x, y)
@@ -512,118 +554,10 @@ impl Scene for EndingScene {
                     .draw_using(&BOLD_FONT);
             });
 
-            let dy = r.h + 0.03;
-            y += dy;
-            x -= dy / 1.9 * 0.4;
-
-            let r = ui
-                .text(tl!("rks-delta"))
-                .pos(x, y)
-                .anchor(1., 0.)
-                .color(semi_white(0.6))
-                .size(s)
-                .draw_using(&BOLD_FONT);
-            let text = if let Some((new_rks, now)) = self.update_state.as_ref().and_then(|it| it.new_rks).zip(self.player_rks) {
-                let delta = new_rks - now;
-                if delta.abs() > 1e-5 {
-                    format!("{:+.2}", delta)
-                } else {
-                    "-".to_owned()
-                }
+            if let Some(status_bounds) = status_badge::draw(ui, &self.status, &self.mod_icons, br.bottom()) {
+                self.btn_status.set(ui, status_bounds);
             } else {
-                "-".to_owned()
-            };
-            ui.text(text).pos(r.right() + 0.03, y).size(s).draw_using(&BOLD_FONT);
-
-            let spd = if (self.speed - 1.).abs() <= 1e-4 {
-                String::new()
-            } else {
-                format!("{:.2}x", self.speed)
-            };
-            let mut status_text = if !self.rated && !self.autoplay && !self.use_keyboard {
-                if spd.is_empty() {
-                    "UNRATED".to_string()
-                } else {
-                    format!("UNRATED {spd}")
-                }
-            } else {
-                spd
-            };
-            if self.mods.contains(Mods::STRICT_JUDGE) {
-                if !status_text.is_empty() {
-                    status_text.push(' ');
-                }
-                status_text.push_str("STRICT");
-            }
-            let status_text = status_text.trim();
-            // mod_icons order: FLIP_X, FADE_OUT, FADE_IN, NIGHTCORE, RAINBOW
-            let active_mod_indices: Vec<usize> = [
-                (Mods::FLIP_X, 0),
-                (Mods::FADE_OUT, 1),
-                (Mods::FADE_IN, 2),
-                (Mods::NIGHTCORE, 3),
-                (Mods::RAINBOW, 4),
-                (Mods::AUTOPLAY, 5),
-                (Mods::NO_SHADER, 6),
-            ]
-            .into_iter()
-            .filter(|(m, _)| self.mods.contains(*m))
-            .map(|(_, idx)| idx)
-            .collect();
-            let ty = br.bottom();
-            let base_x = -0.55 + (1.2 - ty) / 1.9 * 0.4;
-            let skew_factor = 0.4 / 1.9;
-            let has_text = !status_text.is_empty();
-            let has_icons = !active_mod_indices.is_empty();
-            if has_text || has_icons {
-                let text_size = 0.5;
-                let skew_height_ratio = skew_factor;
-                let mut current_x = base_x;
-                let para_h = 0.04;
-                if has_text {
-                    let mut text = ui
-                        .text(status_text)
-                        .pos(current_x + 0.02, ty)
-                        .anchor(0., 0.5)
-                        .no_baseline()
-                        .color(semi_black(0.6))
-                        .size(text_size);
-                    let tr = text.measure_using(&BOLD_FONT);
-                    let r = Rect::new(-1., tr.y, tr.right() + 1.03, tr.h);
-                    let mut b = text.ui.builder(WHITE);
-                    b.add(-1., tr.y);
-                    b.add(r.right(), tr.y);
-                    b.add(r.right() - tr.h * skew_height_ratio, tr.bottom());
-                    b.add(-1., tr.bottom());
-                    b.triangle(0, 1, 2);
-                    b.triangle(0, 2, 3);
-                    b.commit();
-
-                    text.draw_using(&BOLD_FONT);
-                    current_x = tr.right() + 0.04;
-                }
-                for &mod_idx in &active_mod_indices {
-                    let icon_size = para_h * 0.9;
-                    let para_w = para_h + 0.02;
-                    let skew_offset = para_h * skew_height_ratio;
-                    let para_left = current_x;
-                    let para_right = current_x + para_w;
-                    let para_top = ty - para_h / 2.;
-                    let para_bottom = ty + para_h / 2.;
-                    let mut b = ui.builder(WHITE);
-                    b.add(para_left + skew_offset, para_top);
-                    b.add(para_right + skew_offset, para_top);
-                    b.add(para_right, para_bottom);
-                    b.add(para_left, para_bottom);
-                    b.triangle(0, 1, 2);
-                    b.triangle(0, 2, 3);
-                    b.commit();
-                    let icon_x = current_x + (para_w - icon_size) / 2. + skew_offset / 2.;
-                    let icon_y = ty - icon_size / 2.;
-                    let icon_rect = Rect::new(icon_x, icon_y, icon_size, icon_size);
-                    ui.fill_rect(icon_rect, (*self.mod_icons[mod_idx], icon_rect, ScaleType::Fit, semi_black(0.6)));
-                    current_x = para_right + 0.02;
-                }
+                self.btn_status = RectButton::new();
             }
 
             // 结算判定分布图（早 ← → 晚）：21 个桶、0ms 居中。
@@ -680,6 +614,13 @@ impl Scene for EndingScene {
             ui.fill_rect(sr, (*self.illustration, sr.feather(0.15)));
         });
 
+        // Draw the left-aligned table above the illustration so its opening mask cannot hide labels.
+        if project_y < top && self.result.grading.detailed {
+            ui.alpha(pf, |ui| {
+                crate::ui::draw_judgement_grid(ui, &self.result, crate::ui::judgement_grid_area(ui.top), self.detail_mode);
+            });
+        }
+
         ui.alpha(pf, |ui| {
             let s = 0.05;
             let pad = 0.02;
@@ -690,9 +631,7 @@ impl Scene for EndingScene {
             ui.avatar(r.x + s, r.y + s, s, t, Ok(Some(self.player.clone())));
             let lf = r.x + s * 2. + pad;
             ui.text(&self.player_name).pos(lf, r.y + s).anchor(0., 1.).max_width(mw).size(0.6).draw();
-            ui.text(if let Some(new_rks) = self.update_state.as_ref().and_then(|it| it.new_rks) {
-                format!("{new_rks:.2}")
-            } else if let Some(rks) = &self.player_rks {
+            ui.text(if let Some(rks) = &self.player_rks {
                 format!("{rks:.2}")
             } else {
                 String::new()
@@ -716,7 +655,7 @@ impl Scene for EndingScene {
             self.btn_detail.set(ui, dr.feather(0.02));
 
             // 「已应用推荐偏移」提示：与「详情」同高、右对齐在其左侧，显示 5 秒后淡出。
-            if self.offset_applied {
+            if self.applied_offset.is_some() {
                 let a = ((TOAST_HOLD + TOAST_FADE - (t - self.applied_t)) / TOAST_FADE).clamp(0., 1.);
                 if a > 0. {
                     ui.text(tl!("offset-applied"))
@@ -757,9 +696,13 @@ impl Scene for EndingScene {
                     .draw_using(&BOLD_FONT);
             });
 
-            // 「应用推荐偏移」放在「重试」左侧，样式与重试一致（灰底 + 投影）。
+            // Keep the original position on tablets. Only move up if the actual grade grid overlaps.
             r.x -= r.w + 0.02;
-            if !self.offset_applied && self.can_apply() {
+            if self.result.grading.detailed && crate::ui::judgement_grid_area(top).bottom() > r.y {
+                r.x += r.w + 0.02;
+                r.y -= r.h + 0.02;
+            }
+            if self.recommended_offset.is_some() {
                 self.btn_apply.render_shadow(ui, r, t, |ui, path| {
                     ui.fill_path(&path, Color::from_hex_rgb(0x78909c));
                     ui.text(tl!("apply-offset"))
@@ -797,12 +740,11 @@ impl Scene for EndingScene {
         if !self.tr_start.is_nan() {
             return NextScene::None;
         }
-        if self.next != 0 {
-            let _ = self.bgm.pause();
-        }
         match self.next {
             0 => NextScene::None,
-            1 => NextScene::Pop,
+            1 => self
+                .applied_offset
+                .map_or(NextScene::Pop, |offset| NextScene::PopWithResult(Box::new(RetryOffset(offset)))),
             2 => {
                 if let Some(rec) = &self.best_record {
                     NextScene::PopNWithResult(2, Box::new(rec.clone()))
@@ -812,5 +754,38 @@ impl Scene for EndingScene {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    #[test]
+    fn offset_recommendation_centers_the_typical_hit_at_the_played_speed() {
+        let mut config = Config::default();
+        config.offset = 0.03;
+        config.speed = 1.5;
+        // Six late hits and two badly early hits: the old mean says to move earlier.
+        let samples = [-0.180, 0.018, 0.010, -0.150, 0.014, 0.022, 0.016, 0.020];
+        assert!(samples.iter().sum::<f64>() < 0.);
+        for direction in [-1., 1.] {
+            let samples = samples.map(|offset| offset * direction);
+            let updated = recommended_offset(&config, &samples).unwrap();
+            let chart_delta = (updated - config.offset) as f64;
+            let median = direction * 0.015;
+            assert!((median - chart_delta / config.speed as f64).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn offset_recommendation_needs_enough_hits_and_respects_the_offset_limit() {
+        let mut config = Config::default();
+        config.offset = 0.49;
+        assert_eq!(recommended_offset(&config, &[0.08; 7]), None);
+        assert_eq!(recommended_offset(&config, &[0.0001; 8]), None);
+        assert_eq!(recommended_offset(&config, &[0.08; 8]), Some(0.5));
+        config.offset = 0.5;
+        assert_eq!(recommended_offset(&config, &[0.08; 8]), None);
     }
 }

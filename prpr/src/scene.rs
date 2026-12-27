@@ -7,7 +7,7 @@ mod ending;
 pub use ending::{EndingScene, RecordUpdateState};
 
 mod game;
-pub use game::{GameMode, GameScene, SimpleRecord};
+pub use game::{GameMode, GameScene, SimpleRecord, UploadScore};
 
 mod loading;
 pub use loading::{BasicPlayer, LoadingScene, SaveFn, UpdateFn, UploadFn};
@@ -214,23 +214,37 @@ pub fn request_file(id: impl Into<String>) {
     let id: String = id.into();
     #[cfg(target_env = "ohos")]
     let is_photo = id == "avatar";
-    // Phira Pro：图片类导入（图标 / 背景 / 立绘）在 Android / iOS 上走相册选择器。
+    // 背景可以是图片或视频，使用通用文件选择器。
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let is_photo = matches!(id.as_str(), "icon_import" | "background_import" | "appearance_import");
+    let is_photo = matches!(id.as_str(), "icon_import" | "appearance_import" | "hide_upper_import" | "hide_lower_import");
     *CHOSEN_FILE.lock().unwrap() = (Some(id), None);
     cfg_if! {
         if #[cfg(target_os = "android")] {
             unsafe {
                 let env = miniquad::native::attach_jni_env();
+                if (**env).PushLocalFrame.unwrap()(env, 8) != 0 {
+                    return;
+                }
                 let ctx = ndk_context::android_context().context();
                 let class = (**env).GetObjectClass.unwrap()(env, ctx);
                 // 图片类优先用相册（GET_CONTENT image/*）；老包里没有 choosePhoto 时回退文件选择器。
                 let name = if is_photo { c"choosePhoto" } else { c"chooseFile" };
                 let mut method = (**env).GetMethodID.unwrap()(env, class, name.as_ptr() as _, c"()V".as_ptr() as _);
                 if method.is_null() {
+                    if (**env).ExceptionCheck.unwrap()(env) != 0 { (**env).ExceptionClear.unwrap()(env); }
                     method = (**env).GetMethodID.unwrap()(env, class, c"chooseFile".as_ptr() as _, c"()V".as_ptr() as _);
                 }
-                (**env).CallVoidMethod.unwrap()(env, ctx, method);
+                if method.is_null() {
+                    if (**env).ExceptionCheck.unwrap()(env) != 0 { (**env).ExceptionClear.unwrap()(env); }
+                    show_error(anyhow::anyhow!("当前 Android 包缺少文件选择器，请更新完整安装包"));
+                } else {
+                    (**env).CallVoidMethod.unwrap()(env, ctx, method);
+                    if (**env).ExceptionCheck.unwrap()(env) != 0 {
+                        (**env).ExceptionClear.unwrap()(env);
+                        show_error(anyhow::anyhow!("无法打开 Android 文件选择器"));
+                    }
+                }
+                (**env).PopLocalFrame.unwrap()(env, std::ptr::null_mut());
             }
         } else if #[cfg(target_os = "ios")] {
             use objc2::runtime::{AnyObject, ProtocolObject};
@@ -283,8 +297,7 @@ pub fn request_file(id: impl Into<String>) {
                     // SAFETY: The signature is correct.
                     #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]
                     fn did_pick_documents_at_urls(&self, controller: &UIDocumentPickerViewController, urls: &NSArray<NSURL>) {
-                        use objc2_foundation::{NSData, NSDataReadingOptions, NSTemporaryDirectory};
-
+                        use anyhow::Context as _;
                         let Some(url) = urls.firstObject() else {
                             controller.dismissViewControllerAnimated_completion(true, None);
                             show_error(Error::msg("No file was selected").context(ttl!("read-file-failed")));
@@ -293,14 +306,10 @@ pub fn request_file(id: impl Into<String>) {
                         let need_close = unsafe { url.startAccessingSecurityScopedResource() };
 
                         let imported: Result<String> = (|| {
-                            let data = NSData::dataWithContentsOfURL_options_error(&url, NSDataReadingOptions::Uncached)
-                                .map_err(|err| Error::msg(err.localizedDescription().to_string()).context(ttl!("read-file-failed")))?;
-                            let dir = NSTemporaryDirectory();
-                            let path = format!("{}{}", dir, uuid::Uuid::new_v4());
-                            if !data.writeToFile_atomically(&NSString::from_str(&path), true) {
-                                return Err(Error::msg("Unable to copy the selected file to app storage").context(ttl!("read-file-failed")));
-                            }
-                            Ok(path)
+                            let source = url.path().ok_or_else(|| Error::msg("所选文件没有本地路径"))?.to_string();
+                            crate::file_import::prepare(std::path::Path::new(&source), std::path::Path::new(&NSTemporaryDirectory().to_string()))
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .context(ttl!("read-file-failed"))
                         })();
                         if need_close {
                             unsafe { url.stopAccessingSecurityScopedResource() };
@@ -393,10 +402,12 @@ pub fn request_file(id: impl Into<String>) {
 
                     let ext = |e: &str| UTType::typeWithFilenameExtension(&NSString::from_str(e)).unwrap();
                     let types = NSArray::from_retained_slice(&[
+                        UTType::typeWithIdentifier(&NSString::from_str("public.data")).unwrap(),
                         ext("zip"),
                         ext("pez"),
                         ext("jpg"),
                         ext("png"),
+                        UTType::typeWithIdentifier(&NSString::from_str("public.movie")).unwrap(),
                         ext("jpeg"),
                         ext("json"),
                         ext("mp3"),
@@ -411,7 +422,7 @@ pub fn request_file(id: impl Into<String>) {
                         use objc2_ui_kit::UIDocumentPickerMode;
 
                         let ext = NSString::from_str;
-                        let types = NSArray::from_retained_slice(&[ext("public.image"), ext("public.archive")]);
+                        let types = NSArray::from_retained_slice(&[ext("public.data"), ext("public.image"), ext("public.archive")]);
                         UIDocumentPickerViewController::initWithDocumentTypes_inMode(picker, &types, UIDocumentPickerMode::Import)
                     }
                 };
@@ -440,9 +451,30 @@ pub fn return_file(id: String, file: String) {
 }
 
 /// 复制文本到系统剪贴板。
-pub fn copy_to_clipboard(text: &str) {
-    unsafe { get_internal_gl() }.quad_context.clipboard_set(text);
+pub fn copy_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    windows_clipboard::copy(text)?;
+    #[cfg(target_os = "android")]
+    {
+        use jni::{jni_sig, jni_str, objects::JObject, vm::JavaVM};
+        let copied = JavaVM::singleton()?.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            let activity = unsafe { JObject::from_raw(env, ndk_context::android_context().context() as _) };
+            let text = env.new_string(text)?;
+            env.call_method(activity, jni_str!("copyTextToClipboard"), jni_sig!("(Ljava/lang/String;)Z"), &[(&text).into()])?.z()
+        })?;
+        anyhow::ensure!(copied, "Android clipboard unavailable");
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    {
+        let text = text.replace('\0', "�");
+        std::panic::catch_unwind(|| unsafe { get_internal_gl() }.quad_context.clipboard_set(&text))
+            .map_err(|_| anyhow::anyhow!("System clipboard unavailable"))?;
+    }
+    Ok(())
 }
+
+#[cfg(target_os = "windows")]
+mod windows_clipboard;
 
 pub trait Scene {
     fn enter(&mut self, _tm: &mut TimeManager, _target: Option<RenderTarget>) -> Result<()> {
@@ -457,11 +489,20 @@ pub trait Scene {
     fn on_result(&mut self, _tm: &mut TimeManager, _result: Box<dyn Any>) -> Result<()> {
         Ok(())
     }
+    /// Called on the outgoing scene if its replacement failed to enter.
+    /// A loading scene must retain a route back to the chart details.
+    fn on_enter_error(&mut self, _tm: &mut TimeManager, error: Error) -> Result<()> {
+        Err(error)
+    }
     fn touch(&mut self, _tm: &mut TimeManager, _touch: &Touch) -> Result<bool> {
         Ok(false)
     }
     fn update(&mut self, tm: &mut TimeManager) -> Result<()>;
     fn render(&mut self, tm: &mut TimeManager, ui: &mut Ui) -> Result<()>;
+    /// An opaque scene transition can reserve the screen from app overlays.
+    fn suppresses_overlays(&self) -> bool {
+        false
+    }
     fn next_scene(&mut self, _tm: &mut TimeManager) -> NextScene {
         NextScene::None
     }
@@ -524,10 +565,7 @@ impl Main {
         self.update_with_mutate(|_| {})
     }
 
-    pub fn update_with_mutate(&mut self, f: impl Fn(&mut Touch)) -> Result<()> {
-        if self.paused {
-            return Ok(());
-        }
+    fn transition(&mut self) -> Result<()> {
         match self.scenes.last_mut().unwrap().next_scene(&mut self.tm) {
             NextScene::None => {}
             NextScene::Pop => {
@@ -560,22 +598,32 @@ impl Main {
                 self.should_exit = true;
             }
             NextScene::Overlay(mut scene) => {
-                self.times.push(self.tm.now());
+                let previous_time = self.tm.now();
                 scene.enter(&mut self.tm, self.target_chooser.choose())?;
+                self.times.push(previous_time);
                 self.scenes.push(scene);
             }
             NextScene::Replace(mut scene) => {
-                scene.enter(&mut self.tm, self.target_chooser.choose())?;
+                if let Err(error) = scene.enter(&mut self.tm, self.target_chooser.choose()) {
+                    return self.scenes.last_mut().unwrap().on_enter_error(&mut self.tm, error);
+                }
                 *self.scenes.last_mut().unwrap() = scene;
             }
         }
+        Ok(())
+    }
+
+    pub fn update_with_mutate(&mut self, f: impl Fn(&mut Touch)) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
+        self.transition()?;
         Judge::on_new_frame();
         let mut touches = Judge::get_touches();
         touches.iter_mut().for_each(f);
         if !(touches.is_empty() || FULL_LOADING.with(|it| it.borrow().is_some())) {
             let now = self.tm.now();
             let delta = (now - self.last_update_time) / touches.len() as f64;
-            let start_time = self.tm.start_time;
             let mut last_err = None;
             DIALOG.with(|it| -> Result<()> {
                 let mut index = 1;
@@ -591,8 +639,8 @@ impl Main {
                         false
                     } else {
                         drop(guard);
-                        self.tm.seek_to(t);
-                        match self.scenes.last_mut().unwrap().touch(&mut self.tm, touch) {
+                        let scene = self.scenes.last_mut().unwrap();
+                        match self.tm.with_event_time(t, |tm| scene.touch(tm, touch)) {
                             Ok(val) => !val,
                             Err(err) => {
                                 warn!(?err, "failed to handle touch");
@@ -607,7 +655,6 @@ impl Main {
             if let Some(err) = last_err {
                 return Err(err);
             }
-            self.tm.start_time = start_time;
         }
         self.touches = Some(touches);
         self.last_update_time = self.tm.now();
@@ -627,7 +674,7 @@ impl Main {
         let mut ui = Ui::new(painter, self.viewport);
         ui.set_touches(self.touches.take());
         ui.scope(|ui| self.scenes.last_mut().unwrap().render(&mut self.tm, ui))?;
-        if self.top_level {
+        if self.top_level && !self.suppresses_overlays() {
             push_camera_state();
             set_camera(&ui.camera());
             let mut gl = unsafe { get_internal_gl() };
@@ -662,21 +709,17 @@ impl Main {
             if remove {
                 FULL_LOADING.take();
             }
-            // 左下角帧率：只有一个数字，无文字、无背景。
+            // User-positioned FPS overlay, inset from rounded corners and safe areas.
             if crate::ui::SHOW_FPS.load(std::sync::atomic::Ordering::Relaxed) {
                 let fps = f32::from_bits(crate::ui::CURRENT_FPS.load(std::sync::atomic::Ordering::Relaxed));
                 if fps > 0. {
                     // 由视口直接推算屏幕范围：覆盖层阶段 ui.top 与 screen_rect 都不可靠。
-                    // 贴到左下角最边缘并减小字号，避开游玩界面左下角的曲名。
-                    // 用 anchor(0,1) 把整行字贴在 pos 上方；否则默认从 pos 往下排版，
-                    // 会被顶出屏幕底边而看不见。
-                    let vp = crate::ext::get_viewport();
-                    let half_h = vp.3 as f32 / vp.2 as f32;
-                    ui.text(format!("{fps:.0}"))
-                        .pos(-0.99, half_h - 0.006)
-                        .anchor(0., 1.)
-                        .size(0.25)
-                        .draw();
+                    let place = crate::ui::FPS_POSITION.load(std::sync::atomic::Ordering::Relaxed).min(5);
+                    #[cfg(target_os = "ios")]
+                    let safe = crate::frame_pacing::safe_margins();
+                    #[cfg(not(target_os = "ios"))]
+                    let safe = [0f32; 4];
+                    crate::ui::draw_fps_overlay(&mut ui, fps, place, safe);
                 }
             }
             pop_camera_state();
@@ -698,8 +741,34 @@ impl Main {
         self.paused
     }
 
+    pub fn suppresses_overlays(&self) -> bool {
+        self.scenes.last().is_some_and(|scene| scene.suppresses_overlays())
+    }
+
     pub fn should_exit(&self) -> bool {
         self.should_exit
+    }
+
+    /// Replace all active scenes after an unrecoverable failure.
+    ///
+    /// Scene destructors are isolated from the caller because a partially
+    /// failed scene may itself contain a value whose destructor panics.
+    pub fn replace_scene(&mut self, mut scene: Box<dyn Scene>) {
+        let old = std::mem::take(&mut self.scenes);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(old)));
+        self.times.clear();
+        self.touches = None;
+        self.paused = false;
+        self.should_exit = false;
+        // Any open dialog belongs to the destroyed scenes; its listener
+        // closures captured their state, so drop it instead of letting it
+        // overlay the crash scene and swallow its touches.
+        DIALOG.with(|it| *it.borrow_mut() = None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = scene.enter(&mut self.tm, None);
+        }));
+        self.scenes.push(scene);
+        self.last_update_time = self.tm.now();
     }
 }
 
@@ -711,3 +780,98 @@ fn draw_background(tex: Texture2D) {
 }
 
 pub type LocalSceneTask = LocalTask<Result<NextScene>>;
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    struct TestScene {
+        next: NextScene,
+        fail_enter: bool,
+        recover_loading: bool,
+        reported: Rc<RefCell<Option<String>>>,
+    }
+
+    impl Scene for TestScene {
+        fn enter(&mut self, _tm: &mut TimeManager, _target: Option<RenderTarget>) -> Result<()> {
+            anyhow::ensure!(!self.fail_enter, "audio initialization failed");
+            Ok(())
+        }
+        fn on_enter_error(&mut self, _tm: &mut TimeManager, error: Error) -> Result<()> {
+            if self.recover_loading {
+                self.next = NextScene::PopWithResult(Box::new(error));
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        fn on_result(&mut self, _tm: &mut TimeManager, result: Box<dyn Any>) -> Result<()> {
+            *self.reported.borrow_mut() = Some(result.downcast::<Error>().unwrap().to_string());
+            Ok(())
+        }
+        fn next_scene(&mut self, _tm: &mut TimeManager) -> NextScene {
+            std::mem::take(&mut self.next)
+        }
+        fn update(&mut self, _tm: &mut TimeManager) -> Result<()> {
+            Ok(())
+        }
+        fn render(&mut self, _tm: &mut TimeManager, _ui: &mut Ui) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scene(reported: &Rc<RefCell<Option<String>>>) -> TestScene {
+        TestScene {
+            next: NextScene::None,
+            fail_enter: false,
+            recover_loading: false,
+            reported: reported.clone(),
+        }
+    }
+
+    fn main(scenes: Vec<Box<dyn Scene>>, times: Vec<f64>) -> Main {
+        Main {
+            scenes,
+            times,
+            target_chooser: Box::new(None::<RenderTarget>),
+            tm: TimeManager::default(),
+            paused: false,
+            last_update_time: 0.,
+            should_exit: false,
+            top_level: false,
+            touches: None,
+            viewport: None,
+        }
+    }
+
+    #[test]
+    fn failed_game_entry_can_return_loading_error_to_details() {
+        let reported = Rc::new(RefCell::new(None));
+        let mut game = scene(&reported);
+        game.fail_enter = true;
+        let mut loading = scene(&reported);
+        loading.recover_loading = true;
+        loading.next = NextScene::Replace(Box::new(game));
+        let mut app = main(vec![Box::new(scene(&reported)), Box::new(loading)], vec![2.]);
+        app.transition().unwrap();
+        assert_eq!(app.scenes.len(), 2);
+        app.transition().unwrap();
+        assert_eq!(app.scenes.len(), 1);
+        assert!(app.times.is_empty());
+        assert_eq!(reported.borrow().as_deref(), Some("audio initialization failed"));
+    }
+
+    #[test]
+    fn failed_overlay_does_not_leave_a_phantom_time_frame() {
+        let reported = Rc::new(RefCell::new(None));
+        let mut overlay = scene(&reported);
+        overlay.fail_enter = true;
+        let mut parent = scene(&reported);
+        parent.next = NextScene::Overlay(Box::new(overlay));
+        let mut app = main(vec![Box::new(parent)], vec![]);
+        assert!(app.transition().is_err());
+        assert_eq!(app.scenes.len(), 1);
+        assert!(app.times.is_empty());
+    }
+}

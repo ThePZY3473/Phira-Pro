@@ -2,21 +2,30 @@
 prpr_l10n::tl_file!("parser" ptl);
 
 mod extra;
-pub use extra::parse_extra;
+pub use extra::{parse_extra, parse_extra_with_bpm};
+
+/// Accept UTF-8 editor exports without changing the stored chart bytes.
+pub fn json_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
 
 mod pec;
 pub use pec::{parse_pec, SendChart};
 
 mod pgr;
-pub use pgr::parse_phigros;
+pub use pgr::{parse_phigros, parse_phigros_loading};
 
+mod block_area;
 mod rpe;
-pub use rpe::{lint, parse_rpe, RPE_HEIGHT, RPE_WIDTH};
+pub mod rpen;
+pub(crate) use rpe::parse_rpe_with_sidecar;
+pub use rpe::{lint, parse_rpe, parse_rpe_for_analysis, parse_rpe_options, parse_rpe_with_path, RPE_HEIGHT, RPE_WIDTH};
 
 #[derive(Debug, Default)]
 pub struct ParseWarnings {
     pub has_new_speed_events: bool,
     pub has_attach_ui: bool,
+    pub has_rpen_features: bool,
 }
 
 pub(crate) fn process_lines(v: &mut [crate::core::JudgeLine]) {
