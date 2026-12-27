@@ -23,6 +23,9 @@ use std::{
 
 static MANAGE_REQUEST: AtomicBool = AtomicBool::new(false);
 
+/// 本地/自建构建：跳过 Phira Pro 账号激活与设备授权校验，直接进入应用。
+const SKIP_AUTHORIZATION: bool = true;
+
 pub(crate) fn request_management() {
     MANAGE_REQUEST.store(true, Ordering::Relaxed);
 }
@@ -66,6 +69,14 @@ impl Gate {
 
     pub(crate) fn tick(&self) {
         let mut state = self.0.borrow_mut();
+        if SKIP_AUTHORIZATION {
+            state.authorized = true;
+            if state.auto_enter {
+                state.enter = true;
+                state.auto_enter = false;
+            }
+            return;
+        }
         let player = get_data().tokens.as_ref().and(get_data().me.as_ref()).map(|user| user.id);
         if player != state.player {
             let was_signed_in = state.player.is_some();
@@ -102,6 +113,10 @@ impl Gate {
     }
 
     pub(crate) fn open_management(&self) -> bool {
+        if SKIP_AUTHORIZATION {
+            MANAGE_REQUEST.store(false, Ordering::Relaxed);
+            return false;
+        }
         if !MANAGE_REQUEST.swap(false, Ordering::Relaxed) {
             return false;
         }
@@ -113,7 +128,7 @@ impl Gate {
     }
 
     pub(crate) fn authorized(&self) -> bool {
-        self.0.borrow().authorized
+        SKIP_AUTHORIZATION || self.0.borrow().authorized
     }
 
     pub(crate) fn take_enter(&self) -> bool {
