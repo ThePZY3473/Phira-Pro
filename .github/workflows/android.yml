@@ -85,6 +85,12 @@ jobs:
           key: android-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'prpr-avc/ffmpeg-version') }}
           restore-keys: android-${{ runner.os }}-
 
+      - name: Verify cargo metadata
+        run: |
+          set -x
+          cargo --version
+          cargo metadata --locked --format-version 1 --filter-platform aarch64-linux-android --manifest-path phira/Cargo.toml > /dev/null
+
       - name: Make gradlew executable
         run: chmod +x phira-android/gradlew
 
