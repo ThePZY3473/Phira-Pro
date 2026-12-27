@@ -2902,7 +2902,7 @@ dependencies = [
 [[package]]
 name = "macroquad"
 version = "0.3.25"
-source = "git+https://github.com/Phira-Pro/prpr-macroquad?rev=4c6b796055e2d94d21e4930c8a51a277e8fb3b03#4c6b796055e2d94d21e4930c8a51a277e8fb3b03"
+source = "git+https://github.com/ThePZY3473/prpr-macroquad?rev=324748bd3bef4b3715321e07585ddf1cc2e38575#324748bd3bef4b3715321e07585ddf1cc2e38575"
 dependencies = [
  "bumpalo",
  "fontdue",
@@ -2916,7 +2916,7 @@ dependencies = [
 [[package]]
 name = "macroquad_macro"
 version = "0.1.7"
-source = "git+https://github.com/Phira-Pro/prpr-macroquad?rev=4c6b796055e2d94d21e4930c8a51a277e8fb3b03#4c6b796055e2d94d21e4930c8a51a277e8fb3b03"
+source = "git+https://github.com/ThePZY3473/prpr-macroquad?rev=324748bd3bef4b3715321e07585ddf1cc2e38575#324748bd3bef4b3715321e07585ddf1cc2e38575"
 
 [[package]]
 name = "malloc_buf"
