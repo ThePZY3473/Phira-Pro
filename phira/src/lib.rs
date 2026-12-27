@@ -1,7 +1,6 @@
 prpr_l10n::tl_file!("common" ttl crate::);
 
 #[rustfmt::skip]
-#[cfg(closed)]
 mod inner;
 
 mod anim;
@@ -68,22 +67,20 @@ pub static mut DATA: Option<Data> = None;
 #[cfg(target_env = "ohos")]
 use napi_derive_ohos::napi;
 
-#[cfg(closed)]
 pub async fn load_res(name: &str) -> Vec<u8> {
-    let bytes = load_file(name).await.unwrap();
-    inner::resolve_data(bytes)
+    match load_file(name).await {
+        Ok(bytes) => inner::resolve_data(bytes),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[allow(unused)]
 pub async fn load_res_tex(name: &str) -> SafeTexture {
-    #[cfg(closed)]
-    {
-        let bytes = load_res(name).await;
-        let image = image::load_from_memory(&bytes).unwrap();
-        image.into()
+    let bytes = load_res(name).await;
+    match image::load_from_memory(&bytes) {
+        Ok(image) => image.into(),
+        Err(_) => prpr::ext::BLACK_TEXTURE.clone(),
     }
-    #[cfg(not(closed))]
-    prpr::ext::BLACK_TEXTURE.clone()
 }
 
 pub fn sync_data() {

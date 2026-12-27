@@ -100,17 +100,25 @@ impl FileSystem for AssetsChartFileSystem {
         if path == ":info" {
             return Ok(serde_yaml::to_string(&ASSET_CHART_INFO.lock().unwrap().clone())?.into_bytes());
         }
-        #[cfg(closed)]
         {
-            use crate::load_res;
+            use crate::inner;
             if path == ":music" {
-                return Ok(load_res(&format!("res/song/{}/music", self.0)).await);
+                let target = format!("res/song/{}/music", self.0);
+                if let Ok(bytes) = macroquad::file::load_file(&target).await {
+                    return Ok(inner::resolve_data(bytes));
+                }
             }
             if path == ":illu" {
-                return Ok(load_res(&format!("res/song/{}/cover", self.0)).await);
+                let target = format!("res/song/{}/cover", self.0);
+                if let Ok(bytes) = macroquad::file::load_file(&target).await {
+                    return Ok(inner::resolve_data(bytes));
+                }
             }
             if path == ":chart" {
-                return Ok(load_res(&format!("res/song/{}/{}", self.0, self.1)).await);
+                let target = format!("res/song/{}/{}", self.0, self.1);
+                if let Ok(bytes) = macroquad::file::load_file(&target).await {
+                    return Ok(inner::resolve_data(bytes));
+                }
             }
         }
         bail!("not found");

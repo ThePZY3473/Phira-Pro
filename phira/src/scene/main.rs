@@ -210,23 +210,22 @@ impl MainScene {
         Self::init().await?;
         crate::hud::selftest();
 
-        #[cfg(closed)]
-        let bgm = {
-            let bgm_clip = AudioClip::new(crate::load_res("res/bgm").await)?;
-            Some(UI_AUDIO.with(|it| {
-                it.borrow_mut().create_music(
-                    bgm_clip,
-                    sasa::MusicParams {
-                        amplifier: get_data().config.volume_bgm,
-                        loop_mix_time: 5.46,
-                        command_buffer_size: 64,
-                        ..Default::default()
-                    },
-                )
-            })?)
+        let bgm = match AudioClip::new(crate::load_res("res/bgm").await) {
+            Ok(bgm_clip) => UI_AUDIO
+                .with(|it| {
+                    it.borrow_mut().create_music(
+                        bgm_clip,
+                        sasa::MusicParams {
+                            amplifier: get_data().config.volume_bgm,
+                            loop_mix_time: 5.46,
+                            command_buffer_size: 64,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .ok(),
+            Err(_) => None,
         };
-        #[cfg(not(closed))]
-        let bgm = None;
 
         let mut sf = Self::new_inner(bgm, fallback).await?;
         sf.pages.push(Box::new(HomePage::new(Arc::clone(&sf.icons)).await?));
